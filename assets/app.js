@@ -203,6 +203,7 @@
   };
   var iso = function (d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); };
   var TODAY = iso(new Date());
+  function refreshToday() { var t = iso(new Date()); if (t !== TODAY) { TODAY = t; return true; } return false; }
   var parse = function (s) { return s ? new Date(s + 'T00:00:00') : null; };
   var diffDays = function (a, b) {
     if (!a || !b) return null;
@@ -305,6 +306,48 @@
       } catch (e) {}
     }, 300);
   }
+  function saveNow() {
+    if (onlineEnabled && onlineReadOnly) {
+      toast('当前为只读模式，请使用带编辑口令的链接');
+      return;
+    }
+    touchSave();
+    try { localStorage.setItem(APP_KEY, JSON.stringify(APP)); localStorage.setItem(OV_KEY, JSON.stringify(OV)); } catch (e) {}
+    if (serverSaveTimer) { clearTimeout(serverSaveTimer); serverSaveTimer = null; }
+    if (onlineSaveTimer) { clearTimeout(onlineSaveTimer); onlineSaveTimer = null; }
+    scheduleFileSave();
+    if (serverEnabled) {
+      try {
+        fetch(SERVER_API, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ app: APP, ov: OV, ts: lastSaveTs })
+        });
+      } catch (e) {}
+    }
+    if (onlineEnabled) {
+      onlineLastSave = Date.now();
+      try {
+        fetch('/api/state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Edit-Token': ONLINE_TOKEN },
+          body: JSON.stringify({ app: APP, ov: OV, ts: lastSaveTs })
+        }).then(function (r) {
+          if (!r.ok) throw new Error('save failed');
+          return r.json();
+        }).then(function (res) {
+          if (res && res.ts) {
+            lastSaveTs = Number(res.ts) || lastSaveTs;
+            try { localStorage.setItem(TS_KEY, String(lastSaveTs)); } catch (e) {}
+          }
+          toast('已保存');
+        }).catch(function () { toast('在线保存失败，已保存到本机'); });
+      } catch (e) { toast('在线保存失败，已保存到本机'); }
+    } else {
+      toast('已保存到本机');
+    }
+  }
+
   function storeOnlineState(s) {
     try {
       localStorage.setItem(APP_KEY, JSON.stringify(s.app || {}));
@@ -422,7 +465,7 @@
       return n + (OV[k] && typeof OV[k] === 'object' ? Object.keys(OV[k]).length : 0);
     }, 0);
   };
-  var saveOV = function () { touchSave(); try { localStorage.setItem(OV_KEY, JSON.stringify(OV)); } catch (e) {} updateOvBadge(); scheduleServerSave(); scheduleFileSave(); scheduleOnlineSave(); };
+  var saveOV = function () { touchSave(); try { localStorage.setItem(OV_KEY, JSON.stringify(OV)); } catch (e) {} updateOvBadge(); scheduleServerSave(); scheduleFileSave(); scheduleOnlineSave(); queueHistorySnapshot(); };
   var setOV = function (scope, id, patch) {
     OV[scope] = OV[scope] || {};
     OV[scope][id] = Object.assign({}, OV[scope][id] || {}, patch);
@@ -444,7 +487,7 @@
 
   /* ---------------- 可编辑数据（新增/编辑/删除/回收站/排期） ---------------- */
   var APP_KEY = 'pm_app_v1';
-  var APP = { poolAdded: [], poolPatches: {}, keyPatches: {}, recycle: [], purged: [], purgedNames: [], unkeyed: [], wbsOverride: {}, mapPlan: {}, wbsNotDo: {}, wbsHidden: {}, wbsDeleted: [], outsourceMoves: {}, outsourceAdded: [], outsourcePatches: {}, outsourceDeleted: [], outOrder: {}, colorAdded: [], colorPatches: {}, colorDeleted: [] };
+  var APP = { poolAdded: [], poolPatches: {}, keyPatches: {}, recycle: [], purged: [], purgedNames: [], unkeyed: [], wbsOverride: {}, mapPlan: {}, wbsNotDo: {}, wbsHidden: {}, wbsDeleted: [], outsourceMoves: {}, outsourceAdded: [], outsourcePatches: {}, outsourceDeleted: [], outOrder: {}, colorAdded: [], colorPatches: {}, colorDeleted: [], delayRecords: {}, wbsAutoDone: {} };
   try {
     var _app = JSON.parse(localStorage.getItem(APP_KEY) || '{}') || {};
     Object.keys(APP).forEach(function (k) { if (_app[k] != null) APP[k] = _app[k]; });
@@ -462,14 +505,92 @@
     var onlineApp = mergeAppData(APP, onlinePayload.app, Number(onlinePayload.ts || 0) >= localTs);
     Object.keys(onlineApp).forEach(function (k) { APP[k] = onlineApp[k]; });
   }
-  function appSave() { touchSave(); try { localStorage.setItem(APP_KEY, JSON.stringify(APP)); } catch (e) {} scheduleServerSave(); scheduleFileSave(); scheduleOnlineSave(); }
+  function appSave() { touchSave(); try { localStorage.setItem(APP_KEY, JSON.stringify(APP)); } catch (e) {} scheduleServerSave(); scheduleFileSave(); scheduleOnlineSave(); queueHistorySnapshot(); }
+  function revivePurgedName(name) {
+    if (!name) return;
+    APP.purgedNames = (APP.purgedNames || []).filter(function (n) { return n !== name; });
+    APP.unkeyed = (APP.unkeyed || []).filter(function (n) { return n !== name; });
+  }
+  function dedupeAddedPool() {
+    var seen = {}, out = [];
+    (APP.poolAdded || []).slice().reverse().forEach(function (p) {
+      if (!p || seen[p.name]) return;
+      seen[p.name] = true;
+      out.push(p);
+    });
+    APP.poolAdded = out.reverse();
+  }
+  function reviveAddedNames() {
+    var added = {};
+    (APP.poolAdded || []).forEach(function (p) { if (p && p.name) added[p.name] = true; });
+    APP.purgedNames = (APP.purgedNames || []).filter(function (n) { return !added[n]; });
+  }
   function cloneObj(o) { return JSON.parse(JSON.stringify(o)); }
   function uid(prefix) { return (prefix || 'x') + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+
+  var historyReady = false, histRestoring = false, histTimer = null;
+  function undoSnapshot() {
+    return { app: cloneObj(APP), ov: cloneObj(OV), ts: lastSaveTs };
+  }
+  function sameUndoData(snap) {
+    try {
+      return JSON.stringify(snap.app || {}) === JSON.stringify(APP) && JSON.stringify(snap.ov || {}) === JSON.stringify(OV);
+    } catch (e) { return false; }
+  }
+  function initHistoryUndo() {
+    if (!window.history || !history.replaceState) return;
+    try {
+      history.replaceState({ pmUndo: undoSnapshot() }, '', location.href);
+      historyReady = true;
+    } catch (e) { historyReady = false; }
+  }
+  function ensureHistorySnapshot() {
+    if (!historyReady || histRestoring) return;
+    try {
+      if (!history.state || !history.state.pmUndo) history.replaceState({ pmUndo: undoSnapshot() }, '', location.href);
+    } catch (e) {}
+  }
+  function queueHistorySnapshot() {
+    if (!historyReady || histRestoring) return;
+    if (histTimer) clearTimeout(histTimer);
+    histTimer = setTimeout(function () {
+      histTimer = null;
+      if (!historyReady || histRestoring) return;
+      try { history.pushState({ pmUndo: undoSnapshot() }, '', location.href); } catch (e) {}
+    }, 0);
+  }
+  function restoreHistoryEntry() {
+    window.addEventListener('popstate', function (ev) {
+      if (!historyReady || histRestoring) return;
+      var snap = ev.state && ev.state.pmUndo;
+      if (!snap) return;
+      if (sameUndoData(snap)) return;
+      var msg = (snap.ts || 0) < lastSaveTs ? '已撤回上一步' : (snap.ts || 0) > lastSaveTs ? '已还原下一步' : '已恢复历史版本';
+      histRestoring = true;
+      try {
+        localStorage.setItem(APP_KEY, JSON.stringify(snap.app || {}));
+        localStorage.setItem(OV_KEY, JSON.stringify(snap.ov || {}));
+        localStorage.setItem(TS_KEY, String(Date.now()));
+        sessionStorage.setItem('pm_undo_msg', msg);
+      } catch (e) { histRestoring = false; return; }
+      location.reload();
+    });
+  }
+  function showUndoToast() {
+    try {
+      var msg = sessionStorage.getItem('pm_undo_msg');
+      if (!msg) return;
+      sessionStorage.removeItem('pm_undo_msg');
+      setTimeout(function () { toast(msg); }, 350);
+    } catch (e) {}
+  }
 
   var PROJECT_TYPES = ['新产品开发', '性能优化', '原料替代', '行业应用/大客户', '配件', '呆滞料处理'];
   function isShortType(t) { return t === '原料替代' || t === '性能优化'; }
 
   function applyCustomData() {
+    dedupeAddedPool();
+    reviveAddedNames();
     var recycleIds = {};
     (APP.recycle || []).forEach(function (r) { if (r && r.project) recycleIds[r.project.id] = true; });
     var purgedIds = {};
@@ -488,6 +609,12 @@
       var p = D.pool.filter(function (x) { return x.id === id; })[0];
       if (p) Object.assign(p, APP.poolPatches[id]);
     });
+    var seenPoolNames = {};
+    D.pool = D.pool.slice().reverse().filter(function (p) {
+      if (!p || seenPoolNames[p.name]) return false;
+      seenPoolNames[p.name] = true;
+      return true;
+    }).reverse();
     (APP.outsourceAdded || []).forEach(function (o) {
       if (o && !D.outsourcing.some(function (x) { return x.id === o.id; })) D.outsourcing.push(cloneObj(o));
     });
@@ -516,9 +643,21 @@
     D.pool = D.pool.filter(function (p) { return !recycleIds[p.id] && !purgedIds[p.id]; });
 
     Object.keys(APP.keyPatches || {}).forEach(function (id) {
-      var k = D.keyProjects.filter(function (x) { return x.id === id; })[0];
       var patch = APP.keyPatches[id];
-      if (k && patch && (patch.name === k.name || id.indexOf('kp') === 0)) Object.assign(k, patch);
+      if (!patch) return;
+      var k = D.keyProjects.filter(function (x) { return x.id === id; })[0];
+      var byName = false;
+      if (!k && id.indexOf('kp') === 0 && patch.name) {
+        k = D.keyProjects.filter(function (x) { return x.name === patch.name; })[0];
+        byName = !!k;
+      }
+      if (!k) return;
+      if (byName) {
+        var clean = cloneObj(patch); delete clean.id; delete clean.name;
+        Object.assign(k, clean);
+      } else if (patch.name === k.name || id.indexOf('kp') === 0) {
+        Object.assign(k, patch);
+      }
     });
     D.keyProjects = D.keyProjects.filter(function (k) {
       return !unkeyed[k.name] && !purgedIds[k.id] && !recycleIds[k.id] && !recycleNames[k.name] && !purgedNames[k.name];
@@ -534,10 +673,21 @@
         D.keyProjects.push(poolToKey(p));
       }
     });
+    var seenKeyNames = {};
+    D.keyProjects = D.keyProjects.slice().reverse().filter(function (k) {
+      if (seenKeyNames[k.name]) return false;
+      seenKeyNames[k.name] = true;
+      return true;
+    }).reverse();
 
     Object.keys(APP.mapPlan || {}).forEach(function (name) {
       D.pool.forEach(function (p) { if (p.name === name) p.plan = APP.mapPlan[name]; });
       D.keyProjects.forEach(function (k) { if (k.name === name) k.plan = APP.mapPlan[name]; });
+    });
+    Object.keys(APP.delayRecords || {}).forEach(function (name) {
+      var recs = cloneObj(APP.delayRecords[name] || []);
+      D.pool.forEach(function (p) { if (p.name === name) p.delayRecords = cloneObj(recs); });
+      D.keyProjects.forEach(function (k) { if (k.name === name) k.delayRecords = cloneObj(recs); });
     });
 
     Object.keys(APP.wbsOverride || {}).forEach(function (name) {
@@ -553,6 +703,7 @@
     (APP.wbsDeleted || []).forEach(function (name) {
       D.wbs = D.wbs.filter(function (w) { return w.name !== name; });
     });
+    D.wbs.forEach(function (w) { syncWbsProjectCompletion(w.name, false); });
   }
 
   function poolToKey(p) {
@@ -564,16 +715,24 @@
   }
 
   /* ---------- 工作日与 WBS 排期（与 project-dev-schedule 技能一致） ---------- */
-  var HOLIDAYS = {};
+  var HOLIDAYS = {}, MAKEUP_WORKDAYS = {};
   (function () {
-    var ranges = [[2026,1,1,3],[2026,2,15,23],[2026,4,4,6],[2026,5,1,5],[2026,6,19,21],[2026,9,25,27],[2026,10,1,7],[2027,1,1,3],[2027,2,5,13]];
+    var ranges = [
+      [2026,1,1,3],[2026,2,15,23],[2026,4,4,6],[2026,5,1,5],[2026,6,19,21],[2026,9,25,27],[2026,10,1,7],
+      [2027,1,1,3],[2027,2,5,13],[2027,4,3,5],[2027,5,1,5],[2027,6,9,9],[2027,9,15,15],[2027,10,1,7]
+    ];
     ranges.forEach(function (r) {
       var d = new Date(r[0], r[1] - 1, r[2]);
       var end = new Date(r[0], r[1] - 1, r[3]);
       while (d <= end) { HOLIDAYS[iso(d)] = true; d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1); }
     });
+    ['2027-01-31','2027-02-14','2027-05-08','2027-09-26','2027-10-09'].forEach(function (d) { MAKEUP_WORKDAYS[d] = true; });
   })();
-  function isWorkdayDate(d) { return !HOLIDAYS[iso(d)] && d.getDay() !== 0 && d.getDay() !== 6; }
+  function isWorkdayDate(d) {
+    var k = iso(d);
+    if (MAKEUP_WORKDAYS[k]) return true;
+    return !HOLIDAYS[k] && d.getDay() !== 0 && d.getDay() !== 6;
+  }
   function nextWd(d) { d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1); while (!isWorkdayDate(d)) d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1); return d; }
   function prevWd(d) { d = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1); while (!isWorkdayDate(d)) d = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1); return d; }
   function addWdBack(end, n) { var d = new Date(end.getFullYear(), end.getMonth(), end.getDate()), c = 1; while (c < n) { d = prevWd(d); c++; } return d; }
@@ -581,13 +740,39 @@
   function firstWd(y, m) { var d = new Date(y, m - 1, 1); while (!isWorkdayDate(d)) d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1); return d; }
   function lastWd(y, m) { var d = new Date(y, m, 0); while (!isWorkdayDate(d)) d = new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1); return d; }
   function addMonthsDate(d, n) { var y = d.getFullYear(), m = d.getMonth() + n, last = new Date(y, m + 1, 0).getDate(); return new Date(y, m, Math.min(d.getDate(), last)); }
+  function normalizeWorkdayRange(start, end) {
+    var s = start ? parse(start) : null, e = end ? parse(end) : null;
+    if (s && !isWorkdayDate(s)) s = nextWd(s);
+    if (e && !isWorkdayDate(e)) e = prevWd(e);
+    if (s && e && s > e) { var fixed = nextWd(e); s = fixed; e = fixed; }
+    return { start: s ? iso(s) : start, end: e ? iso(e) : end };
+  }
+  function fitStageDurations(durs, cap, milestones) {
+    var total = durs.reduce(function (a, b) { return a + b; }, 0);
+    var guard = 0;
+    while (total > cap && guard++ < 2000) {
+      var big = -1;
+      for (var i = 0; i < durs.length; i++) if (durs[i] > 1 && (big < 0 || durs[i] > durs[big])) big = i;
+      if (big < 0) break;
+      durs[big]--; total--;
+    }
+    guard = 0;
+    while (total < cap && guard++ < 2000) {
+      var small = -1;
+      for (var j = 0; j < durs.length; j++) {
+        if (milestones && milestones[j]) continue;
+        if (small < 0 || durs[j] < durs[small]) small = j;
+      }
+      if (small < 0) {
+        for (var k = 0; k < durs.length; k++) if (small < 0 || durs[k] < durs[small]) small = k;
+      }
+      if (small < 0) break;
+      durs[small]++; total++;
+    }
+    return durs;
+  }
 
   var WBS_TPL = {
-    3: { budgets: [1, 1, 1], stages: [
-      { name: '一、产品计划阶段', tasks: [['2.1','原料路线与技术方案设计（预研）','3D产品开发部',13,'',false,'-'],['2.2','TR2 设计方案评审','3D产品开发部',1,'2.1',true,'-'],['2.3','产品立项评估','产品部',5,'2.2',false,'《产品立项建议书》'],['2.4','PDCP 产品立项决策评审','产品部',1,'2.3',true,'《产品立项决议书》'],['2.5','制定项目计划','产品部',1,'2.4',false,'《项目开发计划书》'],['2.6','项目立项','3D产品开发部',1,'2.5',true,'']] },
-      { name: '二、产品开发小试阶段', tasks: [['3.1','小试制样及内部分析检测','3D产品开发部',21,'2.6',false,'线条/样条测试报告'],['3.2','TR3 小试技术评审','发展部/3D产品开发部',1,'3.1',true,'《小试样品验收评审报告》']] },
-      { name: '三、产品开发中试阶段', tasks: [['4.1','中试制样及内部分析检测','工艺部/3D产品开发部',21,'3.2',false,'-'],['4.2','TR4 中试技术评审','3D产品开发部',1,'4.1',true,'《产品中试报告》']] }
-    ] },
     4: { budgets: [1, 1, 1, 1, 1], stages: [
       { name: '一、产品规划设计阶段', tasks: [['1.1','需求评估','产品部',15,'',false,'《产品需求调研分析报告》'],['1.2','TR1 需求评审','产品部',1,'1.1',true,'《产品机会卡》'],['1.3','产品规划设计方案','产品部',5,'1.2',false,'《产品概念建议书》'],['1.4','CDCP 产品概念决策评审','产品部',1,'1.3',true,'']] },
       { name: '二、产品计划阶段', tasks: [['2.1','原料路线与技术方案设计（预研）','3D产品开发部',13,'1.4',false,'-'],['2.2','TR2 设计方案评审','3D产品开发部',1,'2.1',true,'-'],['2.3','产品立项评估','产品部',5,'2.2',false,'《产品立项建议书》'],['2.4','PDCP 产品立项决策评审','产品部',1,'2.3',true,'《产品立项决议书》'],['2.5','制定项目计划','产品部',1,'2.4',false,'《项目开发计划书》'],['2.6','项目立项','3D产品开发部',1,'2.5',true,'']] },
@@ -609,7 +794,8 @@
     var planEnd = planDate ? parse(planDate) : null;
     if (!planEnd) return null;
     if (!isWorkdayDate(planEnd)) planEnd = prevWd(planEnd);
-    var cdcpMonth = addMonthsDate(planEnd, -months);
+    var totalMonths = tpl.budgets.reduce(function (a, b) { return a + b; }, 0);
+    var cdcpMonth = addMonthsDate(planEnd, -(totalMonths - 1));
     var cursor = { y: cdcpMonth.getFullYear(), m: cdcpMonth.getMonth() + 1 };
     var phases = [];
     tpl.stages.forEach(function (st, si) {
@@ -620,18 +806,7 @@
       if (si === tpl.stages.length - 1) bend = planEnd;
       var cap = workdaysBetween(bstart, bend);
       var orig = st.tasks.map(function (x) { return x[3]; });
-      var durs = orig.slice();
-      function total(a) { return a.reduce(function (s, v) { return s + v; }, 0); }
-      while (total(durs) > cap) {
-        var idx = -1;
-        for (var k = 0; k < durs.length; k++) {
-          if (orig[k] > 1 && durs[k] > Math.max(1, Math.ceil(orig[k] / 3))) {
-            if (idx < 0 || durs[k] > durs[idx]) idx = k;
-          }
-        }
-        if (idx < 0) break;
-        durs[idx] -= 1;
-      }
+      var durs = fitStageDurations(orig.slice(), cap, st.tasks.map(function (x) { return !!x[5]; }));
       var tasks = [];
       var end = bend;
       for (var k = st.tasks.length - 1; k >= 0; k--) {
@@ -651,6 +826,84 @@
       if (cursor.m > 12) { cursor.m -= 12; cursor.y++; }
     });
     return { name: name, priority: '', phases: phases };
+  }
+
+  function wbsStageBudgets(w) {
+    var three = w.phases.length === 3;
+    var six = w.phases.some(function (ph) {
+      return ph.tasks.some(function (t) { return String(t.name).indexOf('外发小试') >= 0; });
+    });
+    return w.phases.map(function (ph) {
+      var n = ph.name || '';
+      if (three) return 1;
+      if (n.indexOf('产品计划') >= 0) return 1;
+      if (n.indexOf('小试') >= 0 || n.indexOf('中试') >= 0) return six ? 2 : 1;
+      return 1;
+    });
+  }
+
+  function findWbsExactOrAlias(name) {
+    if (!name) return null;
+    var w = findWbs(name);
+    if (w) return w;
+    if (WBS_ALIAS[name]) return findWbs(WBS_ALIAS[name]);
+    return null;
+  }
+  function wbsIsCustom(w) {
+    return !!(w && w.phases && w.phases.some(function (ph) {
+      return ph._custom || ph.start || ph.end || ph.notDo != null;
+    }));
+  }
+  function reflowWbsStageSchedule(w) {
+    if (!w || !w.phases || !w.phases.length) return;
+    if (wbsIsCustom(w)) return;
+    var meta = wbsProjectMeta(w.name);
+    var plan = meta && meta.plan;
+    if (!plan) {
+      var ends = w.phases.reduce(function (a, ph) {
+        ph.tasks.forEach(function (t) { if (t.end) a.push(t.end); });
+        return a;
+      }, []).sort();
+      plan = ends.length ? ends[ends.length - 1] : null;
+    }
+    var planEnd = plan ? parse(plan) : null;
+    if (!planEnd) return;
+    if (!isWorkdayDate(planEnd)) planEnd = prevWd(planEnd);
+    var budgets = wbsStageBudgets(w);
+    var totalMonths = budgets.reduce(function (a, b) { return a + b; }, 0);
+    var startMonth = addMonthsDate(planEnd, -(totalMonths - 1));
+    var cursor = { y: startMonth.getFullYear(), m: startMonth.getMonth() + 1 };
+    w.phases.forEach(function (ph, pi) {
+      var n = budgets[pi];
+      var sy = cursor.y, sm = cursor.m, ey = sy, em = sm + n - 1;
+      while (em > 12) { em -= 12; ey++; }
+      var bstart = firstWd(sy, sm), bend = lastWd(ey, em);
+      if (pi === w.phases.length - 1) bend = planEnd;
+      var cap = Math.max(1, workdaysBetween(bstart, bend));
+      var tasks = ph.tasks;
+      var durs = tasks.map(function (t) {
+        var e = taskEff(t);
+        return Math.max(1, +(e.days || 1));
+      });
+      var fitted = fitStageDurations(durs.slice(), cap, tasks.map(function (t) { return !!t.milestone; }));
+      var end = bend;
+      for (var k = tasks.length - 1; k >= 0; k--) {
+        var t = tasks[k], dur = fitted[k];
+        var s = addWdBack(end, dur);
+        t.start = iso(s);
+        t.end = iso(end);
+        t.days = dur;
+        t.month = s.getFullYear() + '年' + (s.getMonth() + 1) + '月';
+        var o = (OV.wbs || {})[t.taskKey];
+        if (o && (Object.prototype.hasOwnProperty.call(o, 'start') || Object.prototype.hasOwnProperty.call(o, 'end'))) {
+          o.start = t.start;
+          o.end = t.end;
+        }
+        end = prevWd(s);
+      }
+      cursor = { y: ey, m: em + 1 };
+      if (cursor.m > 12) { cursor.m -= 12; cursor.y++; }
+    });
   }
 
   function findWbs(name) { return D.wbs.filter(function (w) { return w.name === name; })[0] || null; }
@@ -729,17 +982,18 @@
 
   function shiftWbsMonths(name, delta) {
     if (!delta) return;
-    var w = findWbs(name);
+    var w = findWbsAny(name);
     if (!w) return;
     w.phases.forEach(function (ph) {
+      if (ph.start) ph.start = iso(addMonthsDate(parse(ph.start), delta));
+      if (ph.end) ph.end = iso(addMonthsDate(parse(ph.end), delta));
       ph.tasks.forEach(function (t) {
         if (t.start) t.start = iso(addMonthsDate(parse(t.start), delta));
         if (t.end) t.end = iso(addMonthsDate(parse(t.end), delta));
-        if (t.actual) t.actual = iso(addMonthsDate(parse(t.actual), delta));
         if (t.start) t.month = parse(t.start).getFullYear() + '年' + (parse(t.start).getMonth() + 1) + '月';
       });
     });
-    APP.wbsOverride[name] = cloneObj(w.phases);
+    APP.wbsOverride[w.name] = cloneObj(w.phases);
     appSave();
   }
 
@@ -747,20 +1001,87 @@
     var w = buildWbsProject(name, months, planDate);
     if (!w) return null;
     APP.wbsDeleted = (APP.wbsDeleted || []).filter(function (n) { return n !== name; });
-    if (OV.wbs) {
-      var changed = false;
-      Object.keys(OV.wbs).forEach(function (k) {
-        if (k.indexOf(name + '|') === 0) { delete OV.wbs[k]; changed = true; }
+    var old = findWbs(name);
+    var oldByKey = {}, oldBySeq = {};
+    if (old) old.phases.forEach(function (ph) {
+      ph.tasks.forEach(function (t) {
+        oldByKey[t.taskKey] = t;
+        if (!oldBySeq[t.seq]) oldBySeq[t.seq] = t;
       });
+    });
+    w.phases.forEach(function (ph) {
+      ph.tasks.forEach(function (t) {
+        var src = oldByKey[t.taskKey] || oldBySeq[t.seq];
+        if (!src || (src.name && t.name && src.name !== t.name)) return;
+        ['done', 'actual', 'status', 'notDo'].forEach(function (f) {
+          if (Object.prototype.hasOwnProperty.call(src, f)) t[f] = src[f];
+        });
+      });
+    });
+    if (OV.wbs) {
+      var changed = false, progress = {}, newKeys = {};
+      w.phases.forEach(function (ph) { ph.tasks.forEach(function (t) { newKeys[t.taskKey] = true; }); });
+      Object.keys(OV.wbs).forEach(function (k) {
+        if (k.indexOf(name + '|') !== 0) return;
+        changed = true;
+        var o = OV.wbs[k] || {}, keep = {};
+        if (newKeys[k]) {
+          ['done', 'actual', 'notDo'].forEach(function (f) {
+            if (Object.prototype.hasOwnProperty.call(o, f)) keep[f] = o[f];
+          });
+          if (Object.keys(keep).length) progress[k] = keep;
+        }
+        delete OV.wbs[k];
+      });
+      Object.keys(progress).forEach(function (k) { OV.wbs[k] = progress[k]; });
       if (changed) saveOV();
     }
-    var old = findWbs(name);
     if (old) { old.phases = w.phases; }
     else D.wbs.push(w);
     APP.wbsOverride[name] = cloneObj(w.phases);
     WBS_BY_NORM[normalize(name)] = old || w;
     appSave();
     return w;
+  }
+
+  function applyWbsPhases(name, phases, months) {
+    if (!name || !phases || !phases.length) return null;
+    var existing = findWbsExactOrAlias(name);
+    var target = existing ? existing.name : name;
+    var copy = cloneObj(phases);
+    copy.forEach(function (ph) {
+      wbsDerivePhaseRange(ph);
+      ph._custom = true;
+      ph.tasks.forEach(function (t) { t.taskKey = target + '|' + t.seq; });
+    });
+    APP.wbsDeleted = (APP.wbsDeleted || []).filter(function (n) { return n !== target && n !== name; });
+    delete APP.wbsHidden[target];
+    delete APP.wbsHidden[name];
+    if (OV.wbs) {
+      Object.keys(OV.wbs).forEach(function (k) {
+        if (k.indexOf(target + '|') !== 0) return;
+        var o = OV.wbs[k] || {}, keep = {};
+        ['done', 'actual'].forEach(function (f) { if (Object.prototype.hasOwnProperty.call(o, f)) keep[f] = o[f]; });
+        if (Object.keys(keep).length) OV.wbs[k] = keep; else delete OV.wbs[k];
+      });
+      saveOV();
+    }
+    var old = findWbs(target);
+    if (old) old.phases = copy;
+    else D.wbs.push({ name: target, priority: '', phases: copy });
+    APP.wbsOverride[target] = cloneObj(copy);
+    WBS_BY_NORM[normalize(target)] = old || findWbs(target);
+    appSave();
+    return copy;
+  }
+
+  function setProjectDelayRecords(name, recs) {
+    if (!name) return;
+    var list = cloneObj(recs || []);
+    APP.delayRecords = APP.delayRecords || {};
+    APP.delayRecords[name] = cloneObj(list);
+    D.pool.forEach(function (p) { if (p.name === name) p.delayRecords = cloneObj(list); });
+    D.keyProjects.forEach(function (k) { if (k.name === name) k.delayRecords = cloneObj(list); });
   }
 
   function monthDelta(a, b) {
@@ -788,6 +1109,178 @@
 
   var WBS_BY_NORM = {};
   D.wbs.forEach(function (w) { WBS_BY_NORM[normalize(w.name)] = w; });
+  D.wbs.forEach(reflowWbsStageSchedule);
+  var D_ALL = {
+    pool: D.pool.slice(), keyProjects: D.keyProjects.slice(), wbs: D.wbs.slice(),
+    colors: D.colors.slice(), outsourcing: D.outsourcing.slice(),
+    months: (D.meta.months || []).slice()
+  };
+  function yearMonths(year) {
+    var y = String(year), out = [];
+    for (var m = 1; m <= 12; m++) out.push({ label: y + '.' + pad(m), key: y + '-' + pad(m), year: +y, short: m + '月' });
+    return out;
+  }
+
+  function yearNum(v) { return v && /^\d{4}/.test(String(v)) ? +String(v).slice(0, 4) : null; }
+  function yearDatesMatch(dates, done, actual) {
+    var years = (dates || []).map(yearNum).filter(function (n) { return n != null; });
+    if (!years.length) return false;
+    var min = Math.min.apply(null, years), max = Math.max.apply(null, years);
+    var end = done ? (yearNum(actual) || max) : null;
+    var y = +state.year;
+    if (years.indexOf(y) >= 0) return true;
+    if (end != null) return y >= min && y <= end;
+    return y >= min;
+  }
+  function allWbsByName(name) {
+    if (!name) return null;
+    if (WBS_ALIAS[name]) {
+      var alias = WBS_ALIAS[name];
+      var hit = D_ALL.wbs.filter(function (w) { return w.name === alias; })[0];
+      if (hit) return hit;
+    }
+    var n = normalize(name);
+    return D_ALL.wbs.filter(function (w) { return normalize(w.name) === n; })[0] || null;
+  }
+  function allWbsDates(w) {
+    var out = [];
+    if (!w) return out;
+    w.phases.forEach(function (ph) {
+      ph.tasks.forEach(function (t) {
+        var e = taskEff(t);
+        if (e.start) out.push(e.start);
+        if (e.end) out.push(e.end);
+        if (e.actual) out.push(e.actual);
+      });
+    });
+    return out;
+  }
+  function projectAllDates(p) {
+    var out = [];
+    ['founded', 'started', 'plan', 'actual', 'smallReview', 'pilotReview'].forEach(function (k) { if (p[k]) out.push(p[k]); });
+    delayRecordsOf(p).forEach(function (r) { if (r && r.plan) out.push(r.plan); });
+    return out.concat(allWbsDates(allWbsByName(p.name)));
+  }
+  function projectMatchesYear(p) {
+    if (!state.year) return true;
+    if (!p.plan) return true;
+    var y = +state.year;
+    if (yearNum(p.plan) === y) return true;
+    return delayRecordsOf(p).some(function (r) { return r && r.plan && yearNum(r.plan) === y; });
+  }
+  function wbsMatchesYear(w) {
+    if (!state.year) return true;
+    var y = String(state.year);
+    var taskEffs = flattenWbs(w).map(taskEff);
+    var hasTaskInYear = taskEffs.some(function (t) {
+      if (t.notDo) return false;
+      return [t.start, t.end, t.actual].some(function (d) { return d && d.slice(0, 4) === y; });
+    });
+    if (hasTaskInYear) return true;
+    var meta = D_ALL.keyProjects.concat(D_ALL.pool).filter(function (x) { return x.name === w.name; })[0];
+    if (meta) return projectMatchesYear(meta);
+    var tasks = taskEffs;
+    var dates = [];
+    tasks.forEach(function (t) { if (t.start) dates.push(t.start); if (t.end) dates.push(t.end); if (t.actual) dates.push(t.actual); });
+    var active = tasks.filter(function (t) { return !t.notDo; });
+    var done = active.length > 0 && active.every(function (t) { return t.done === '已完成'; });
+    var actual = active.map(function (t) { return t.actual; }).filter(Boolean).sort().pop() || null;
+    return yearDatesMatch(dates, done, actual);
+  }
+  function recordMatchesYear(rec, fields, done, actual) {
+    if (!state.year) return true;
+    var dates = [];
+    fields.forEach(function (k) { if (rec[k]) dates.push(rec[k]); });
+    return yearDatesMatch(dates, done, actual);
+  }
+  function mergeRecords(all, cur, keyFn) {
+    var map = {};
+    all.forEach(function (x) { map[keyFn(x)] = x; });
+    cur.forEach(function (x) { map[keyFn(x)] = x; });
+    return Object.keys(map).map(function (k) { return map[k]; });
+  }
+  function syncYearData() {
+    if (!D_ALL) return;
+    D_ALL.pool = mergeRecords(D_ALL.pool, D.pool, function (x) { return x.id; });
+    D_ALL.keyProjects = mergeRecords(D_ALL.keyProjects, D.keyProjects, function (x) { return x.id; });
+    D_ALL.wbs = mergeRecords(D_ALL.wbs, D.wbs, function (x) { return x.name; });
+    D_ALL.colors = mergeRecords(D_ALL.colors, D.colors, function (x) { return x.id; });
+    D_ALL.outsourcing = mergeRecords(D_ALL.outsourcing, D.outsourcing, function (x) { return x.id; });
+
+    var recycleIds = {}, recycleNames = {}, purgedIds = {}, purgedNames = {}, keyGone = {};
+    var colorGone = {}, outGone = {}, wbsGone = {}, wbsHidden = {};
+    (APP.recycle || []).forEach(function (r) {
+      if (!r) return;
+      if (r.project) { recycleIds[r.project.id] = true; recycleNames[r.project.name] = true; if (r.key) keyGone[r.key.id] = true; }
+      if (r.kind === 'color' && r.color) colorGone[r.color.id] = true;
+    });
+    (APP.purged || []).forEach(function (id) { purgedIds[id] = true; });
+    (APP.purgedNames || []).forEach(function (n) { purgedNames[n] = true; });
+    (APP.unkeyed || []).forEach(function (n) { keyGone[n] = true; });
+    (APP.colorDeleted || []).forEach(function (id) { colorGone[id] = true; });
+    (APP.outsourceDeleted || []).forEach(function (id) { outGone[id] = true; });
+    (APP.wbsDeleted || []).forEach(function (n) { wbsGone[n] = true; });
+    Object.keys(APP.wbsHidden || {}).forEach(function (n) { wbsHidden[n] = true; });
+
+    D_ALL.pool = D_ALL.pool.filter(function (p) { return !recycleIds[p.id] && !purgedIds[p.id] && !purgedNames[p.name]; });
+    D_ALL.keyProjects = D_ALL.keyProjects.filter(function (k) {
+      return !recycleIds[k.id] && !purgedIds[k.id] && !purgedNames[k.name] && !keyGone[k.name] && !keyGone[k.id];
+    });
+    D_ALL.colors = D_ALL.colors.filter(function (c) { return !colorGone[c.id]; });
+    D_ALL.outsourcing = D_ALL.outsourcing.filter(function (o) { return !outGone[o.id]; });
+    D_ALL.wbs = D_ALL.wbs.filter(function (w) { return !wbsGone[w.name] && !wbsHidden[w.name]; });
+
+    if (!state.year) {
+      D.pool = D_ALL.pool;
+      D.keyProjects = D_ALL.keyProjects;
+      D.wbs = D_ALL.wbs;
+      D.colors = D_ALL.colors;
+      D.outsourcing = D_ALL.outsourcing;
+      D.meta.months = D_ALL.months;
+      return;
+    }
+    var y = String(state.year);
+    D.meta.months = yearMonths(y);
+    D.pool = D_ALL.pool.filter(projectMatchesYear);
+    D.keyProjects = D_ALL.keyProjects.filter(projectMatchesYear);
+    D.wbs = D_ALL.wbs.filter(wbsMatchesYear);
+    D.colors = D_ALL.colors.filter(function (c) { return recordMatchesYear(c, ['request', 'due', 'finish'], c.done === '已完成', c.finish); });
+    D.outsourcing = D_ALL.outsourcing.filter(function (o) {
+      var done = !!(o.adopted || o.progress === '完成引进' || o.progress === '不引进');
+      var actual = [o.adoptDate, o.actualDate, o.confirm2Date, o.sample2Date, o.confirm1Date, o.sample1Date].filter(Boolean).sort().pop() || null;
+      return recordMatchesYear(o, ['sample1Date', 'confirm1Date', 'sample2Date', 'confirm2Date', 'adoptDate', 'actualDate', 'planAdopt'], done, actual);
+    });
+    if (state.overview) {
+      var cal = state.overview.calMonth || '';
+      if (cal.slice(0, 4) !== y) state.overview.calMonth = y + '-' + (currentMonthKey().slice(5) || '01');
+      if (state.overview.typeMonth && state.overview.typeMonth.slice(0, 4) !== y) state.overview.typeMonth = '';
+      if (state.overview.wbsMonth && state.overview.wbsMonth.slice(0, 4) !== y) state.overview.wbsMonth = '';
+    }
+    if (state.wbs && state.wbs.month && state.wbs.month.slice(0, 4) !== y) state.wbs.month = '';
+    if (state.map && state.map.month) {
+      state.map.month = msList(state.map.month).filter(function (m) {
+        return D.meta.months.some(function (x) { return x.key === m; });
+      });
+    }
+  }
+  function yearFilterYears() {
+    var ys = {};
+    var add = function (v) { var y = yearNum(v); if (y) ys[y] = true; };
+    D_ALL.pool.forEach(function (p) { projectAllDates(p).forEach(add); });
+    D_ALL.keyProjects.forEach(function (p) { projectAllDates(p).forEach(add); });
+    D_ALL.colors.forEach(function (c) { ['request', 'due', 'finish'].forEach(function (k) { add(c[k]); }); });
+    D_ALL.outsourcing.forEach(function (o) { ['sample1Date', 'confirm1Date', 'sample2Date', 'confirm2Date', 'adoptDate', 'actualDate', 'planAdopt'].forEach(function (k) { add(o[k]); }); });
+    (D_ALL.months || []).forEach(function (m) { add(m.key); });
+    return Object.keys(ys).sort();
+  }
+  function refreshYearFilter() {
+    var sel = $('#yearFilter');
+    if (!sel) return;
+    var years = yearFilterYears();
+    var html = '<option value="">全部</option>' + years.map(function (y) { return '<option value="' + y + '">' + y + ' 年</option>'; }).join('');
+    if (sel.innerHTML !== html) sel.innerHTML = html;
+    sel.value = state.year || '';
+  }
 
   function wbsFor(name) {
     if (!name) return null;
@@ -814,16 +1307,103 @@
   }
   function taskEff(t) {
     var o = (OV.wbs || {})[t.taskKey] || {};
-    var notDo = !!(o.notDo || t.notDo);
+    var notDo = Object.prototype.hasOwnProperty.call(o, 'notDo') ? !!o.notDo : !!t.notDo;
     var done = notDo ? '未完成' : (o.done || t.done);
     var actual = Object.prototype.hasOwnProperty.call(o, 'actual') ? o.actual : t.actual;
-    var start = o.start || t.start, end = o.end || t.end;
+    var range = normalizeWorkdayRange(o.start || t.start, o.end || t.end);
+    var start = range.start, end = range.end;
     return Object.assign({}, t, {
       done: done, actual: actual, status: o.status || t.status,
       days: o.days != null ? o.days : t.days,
       start: start, end: end, notDo: notDo,
       late: !notDo && done !== '已完成' && end && end < TODAY
     });
+  }
+  function addWdForward(d, n) {
+    var x = new Date(d.getFullYear(), d.getMonth(), d.getDate()), c = 0;
+    while (c < n) { x = nextWd(x); c++; }
+    return x;
+  }
+  function buildDelayViews(tasks, recs) {
+    var map = {};
+    if (!recs || !recs.length) return map;
+    recs.forEach(function (rec) {
+      if (!rec.plan || !rec.node) return;
+      var idx = -1;
+      for (var i = 0; i < tasks.length; i++) {
+        if (String(tasks[i].seq) === String(rec.node) || tasks[i].name === rec.nodeName) { idx = i; break; }
+      }
+      if (idx < 0) return;
+      var subset = tasks.slice(idx);
+      var prev = null;
+      for (var pi = idx - 1; pi >= 0; pi--) {
+        if (!tasks[pi].notDo) { prev = tasks[pi]; break; }
+      }
+      var anchor = (prev && (prev.actual || prev.end)) || tasks[idx].actual || tasks[idx].start || TODAY;
+      var anchorDate = parse(anchor);
+      var cursorStart = nextWd(anchorDate);
+      var planDate = parse(rec.plan);
+      if (!isWorkdayDate(planDate)) planDate = prevWd(planDate);
+      var origDays = subset.map(function (t) { return Math.max(1, +(t.days || 1)); });
+      var totalOrig = origDays.reduce(function (a, b) { return a + b; }, 0);
+      var totalWork = workdaysBetween(cursorStart, planDate);
+      if (totalWork < 1) totalWork = totalOrig;
+      var newDays = origDays.slice();
+      if (totalWork > totalOrig) {
+        var extra = totalWork - totalOrig;
+        var longest = 0;
+        for (var j = 1; j < newDays.length; j++) if (newDays[j] > newDays[longest]) longest = j;
+        newDays[longest] += extra;
+      } else if (totalWork < totalOrig) {
+        var deficit = totalOrig - totalWork;
+        var order = newDays.map(function (d, i) { return i; }).sort(function (a, b) { return newDays[b] - newDays[a]; });
+        while (deficit > 0) {
+          var changed = false;
+          for (var oi = 0; oi < order.length && deficit > 0; oi++) {
+            var di = order[oi];
+            if (newDays[di] > 1) { newDays[di]--; deficit--; changed = true; }
+          }
+          if (!changed) break;
+        }
+      }
+      var cursor = cursorStart;
+      subset.forEach(function (t, i) {
+        var days = Math.max(1, newDays[i]);
+        var endDate = addWdForward(cursor, days - 1);
+        if (!map[t.taskKey]) map[t.taskKey] = [];
+        map[t.taskKey].push({ seq: rec.seq, start: iso(cursor), end: iso(endDate), days: days });
+        cursor = nextWd(endDate);
+      });
+      var lastTask = subset[subset.length - 1];
+      var lastViews = lastTask ? map[lastTask.taskKey] : null;
+      var lastView = (lastViews && lastViews.length) ? lastViews[lastViews.length - 1] : null;
+      if (lastView && planDate >= parse(lastView.start)) {
+        lastView.end = iso(planDate);
+        lastView.days = Math.max(1, workdaysBetween(parse(lastView.start), planDate));
+      }
+    });
+    Object.keys(map).forEach(function (k) { map[k].sort(function (a, b) { return (+a.seq || 0) - (+b.seq || 0); }); });
+    tasks.forEach(function (t) {
+      var views = map[t.taskKey];
+      if (!views || !views.length) return;
+      if (t._delayEdits) {
+        views.forEach(function (v) {
+          var ed = t._delayEdits[String(v.seq)];
+          if (ed && ed.start && ed.end && parse(ed.start) <= parse(ed.end)) {
+            v.start = ed.start; v.end = ed.end; v.days = Math.max(1, workdaysBetween(parse(ed.start), parse(ed.end)));
+          }
+        });
+      }
+    });
+    return map;
+  }
+  function delayedTaskMap(projName) {
+    var w = findWbs(projName);
+    if (!w && state.year) w = allWbsByName(projName);
+    if (!w) return {};
+    var recs = (APP.delayRecords || {})[projName] || [];
+    if (!recs.length) return {};
+    return buildDelayViews(flattenWbs(w).map(taskEff), recs);
   }
   function taskRisk(t) {
     if (!t || t.done === '已完成' || t.notDo || !t.end) return false;
@@ -836,13 +1416,13 @@
     if (taskRisk(t)) return { cls: 'amber', text: '延期风险' };
     return { cls: 'teal', text: '正常' };
   }
-  function statusSelectHtml(t) {
+  function statusSelectHtml(t, attr) {
     var stVal = t.notDo ? 'notdo' : t.late ? 'delay' : taskRisk(t) ? 'risk' : 'normal';
     var opts = [['normal', '正常'], ['notdo', '不开展'], ['delay', '延期'], ['risk', '延期风险']].map(function (o) {
       var dis = o[0] === 'delay' || o[0] === 'risk';
       return '<option value="' + o[0] + '"' + (dis ? ' disabled' : '') + (stVal === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
     }).join('');
-    return '<select class="status-select" data-wbsstatus="' + esc(t.taskKey) + '">' + opts + '</select>';
+    return '<select class="status-select" ' + (attr || 'data-wbsstatus') + '="' + esc(t.taskKey) + '">' + opts + '</select>';
   }
 
   var CN_NUM = '一二三四五六七八九';
@@ -872,22 +1452,77 @@
     return { total: active.length, done: done, late: late, pct: pct(done, active.length), next: next, tasks: tasks };
   }
 
+  function syncWbsCompletionForTask(taskKey, persist) {
+    var w = D.wbs.filter(function (x) { return flattenWbs(x).some(function (t) { return t.taskKey === taskKey; }); })[0];
+    if (w) syncWbsProjectCompletion(w.name, persist);
+  }
+  function syncWbsProjectCompletion(name, persist) {
+    var w = findWbs(name);
+    if (!w) return false;
+    var active = flattenWbs(w).map(taskEff).filter(function (t) { return !t.notDo; });
+    if (!active.length) return false;
+    var allDone = active.every(function (t) { return t.done === '已完成'; });
+    if (!APP.wbsAutoDone) APP.wbsAutoDone = {};
+    var auto = APP.wbsAutoDone[name];
+    if (auto === true) auto = { pool: true, key: true };
+    if (!auto || typeof auto !== 'object') auto = {};
+    var p = D.pool.filter(function (x) { return x.name === name; })[0];
+    var k = D.keyProjects.filter(function (x) { return x.name === name; })[0];
+    var changed = false;
+    var lastActive = active[active.length - 1];
+    var actual = (lastActive && lastActive.actual) || active.map(function (t) { return t.actual; }).filter(Boolean).sort().slice(-1)[0] || TODAY;
+    if (allDone) {
+      if (p && p.done !== '已完成' && p.status !== '取消') {
+        p.done = '已完成'; p.actual = p.actual || actual;
+        APP.poolPatches[p.id] = cloneObj(p); auto.pool = true; changed = true;
+      }
+      if (k && k.done !== '已完成' && k.status !== '取消') {
+        k.done = '已完成'; k.actual = k.actual || actual;
+        APP.keyPatches[k.id] = cloneObj(k); auto.key = true; changed = true;
+      }
+      if (changed) APP.wbsAutoDone[name] = auto;
+    } else if (auto.pool || auto.key) {
+      if (auto.pool && p) {
+        p.done = '未完成'; p.actual = null;
+        APP.poolPatches[p.id] = cloneObj(p); changed = true;
+      }
+      if (auto.key && k) {
+        k.done = '未完成'; k.actual = null;
+        APP.keyPatches[k.id] = cloneObj(k); changed = true;
+      }
+      delete APP.wbsAutoDone[name];
+    }
+    if (changed && persist) appSave();
+    return changed;
+  }
+
   function poolState(p) {
     if (p.done === '已完成') return p.status === '取消' ? 'cancel' : 'done';
     if (p.status === '取消') return 'cancel';
     if (p.status === '暂停') return 'paused';
     if (p.status === '未开展') return 'planned';
     if (p.status === '延期') return 'delay';
+    if (p.status === '延期风险') return 'delay';
     if (p.plan && p.plan < TODAY) return 'delay';
     var d = leftDays(p);
     if (d != null && d >= 0 && d <= 7) return 'delay';
     return 'active';
   }
   function displayStatus(p) {
+    var dn = delayRecordsOf(p).length;
+    if (dn > 0 && p.status !== '取消') return { key: 'delay', cls: 'delay', text: dn > 1 ? dn + '次延期' : '延期' };
     var s = poolState(p);
-    if (s === 'done') return p.status === '延期' ? { key: 'delay', cls: 'delay', text: '延期' } : { key: 'active', cls: 'active', text: '正常' };
+    if (s === 'done') {
+      var lateDone = !!(p.actual && p.plan && p.actual > p.plan);
+      if (lateDone) {
+        var dn = delayRecordsOf(p).length;
+        return { key: 'delay', cls: 'delay', text: dn > 1 ? dn + '次延期' : '延期' };
+      }
+      return { key: 'active', cls: 'active', text: '正常' };
+    }
     if (s === 'delay') {
       var d = leftDays(p);
+      if (p.status === '延期风险') return { key: 'risk', cls: 'risk', text: '延期风险' };
       if (p.status !== '延期' && d != null && d >= 0 && d <= 7) return { key: 'risk', cls: 'risk', text: '延期风险' };
       return { key: 'delay', cls: 'delay', text: '延期' };
     }
@@ -896,22 +1531,31 @@
     if (s === 'cancel') return { key: 'cancel', cls: 'cancel', text: '取消' };
     return { key: 'active', cls: 'active', text: '正常' };
   }
-  function displayStatusChip(p) { var d = displayStatus(p); return chip(d.cls, d.text); }
+  function displayStatusChip(p) { var dc = delayStatusChip(p); if (dc) return dc; var d = displayStatus(p); return chip(d.cls, d.text); }
   function stateChip(p) {
+    var dc = delayStatusChip(p);
+    if (dc) return dc;
     var s = poolState(p);
     if (s === 'delay' && p.status !== '延期') {
       var d = leftDays(p);
-      if (d != null && d >= 0 && d <= 7) return chip('risk', '延期风险');
+      if (p.status === '延期风险' || (d != null && d >= 0 && d <= 7)) return chip('risk', '延期风险');
       return chip('delay', '延期');
     }
-    if (s === 'done' && p.status === '延期') return chip('done', '延期完成');
+    if (s === 'done') {
+      var late = !!(p.actual && p.plan && p.actual > p.plan);
+      if (late) {
+        var n = delayRecordsOf(p).length;
+        return chip('delay', n > 1 ? n + '次延期' : '延期');
+      }
+      return chip('done');
+    }
     return chip(s);
   }
   function keyRiskInfo(k) {
     if (k.done === '已完成' || k.status === '取消') return null;
     var d = leftDays(k);
     if (k.status === '延期' || (d != null && d < 0)) return { kind: 'delay', days: d };
-    if (d != null && d >= 0 && d <= 7) return { kind: 'window', days: d };
+    if (k.status === '延期风险' || (d != null && d >= 0 && d <= 7)) return { kind: 'window', days: d };
     return null;
   }
   function personTag(name) {
@@ -942,19 +1586,70 @@
   }
   function leftHTML(p) {
     if (p.done === '已完成') {
-      var cycle = p.actual && p.started ? diffDays(p.started, p.actual) : null;
-      return '<span class="num days-done">' + (cycle != null ? '周期 ' + cycle + ' 天' : '已完成') + '</span>';
+      var pstart = projectWbsInfo(p.name).firstStart || p.started;
+      var cycle = p.actual && pstart ? diffDays(pstart, p.actual) : null;
+      return '<span class="num days-done">' + (cycle != null ? cycle + ' 天' : '已完成') + '</span>';
     }
     if (p.status === '取消' || p.status === '暂停' || p.status === '未开展') return '<span class="num faint">—</span>';
     var d = leftDays(p);
     if (d == null) return '<span class="num faint">未定</span>';
     if (d < 0) return '<span class="num days-hot">延期 ' + Math.abs(d) + ' 天</span>';
-    if (d <= 21) return '<span class="num days-hot">剩 ' + d + ' 天</span>';
     return '<span class="num days-ok">剩 ' + d + ' 天</span>';
   }
+  function delayRecordsOf(p) {
+    if (!p) return [];
+    var mapped = (APP.delayRecords || {})[p.name];
+    if (mapped) return mapped;
+    return p.delayRecords || [];
+  }
+  function lastDelayPlanOf(p) {
+    var recs = delayRecordsOf(p), last = null;
+    recs.forEach(function (r) {
+      if (r && r.plan && (!last || (+r.seq || 0) > (+last.seq || 0))) last = r;
+    });
+    return last ? last.plan : null;
+  }
+  function delayPlanLines(p) {
+    return delayRecordsOf(p).map(function (r) {
+      return '<span class="delay-plan-line">' + esc(r.seq) + '次延期：' + fmt(r.plan) + '</span>';
+    }).join('');
+  }
+  function delayBadge(p) {
+    var recs = delayRecordsOf(p);
+    if (!recs.length) return '';
+    var tip = recs.length + '次延期\n' + recs.map(function (r) { return r.seq + '次延期：' + (r.plan ? fmt(r.plan) : '未设置'); }).join('\n');
+    return '<span class="delay-badge" title="' + esc(tip) + '">!</span>';
+  }
+  function delayName(name, p) {
+    var has = delayRecordsOf(p).length > 0;
+    return '<span class="delay-name' + (has ? ' has-delay' : '') + '">' + esc(name) + delayBadge(p) + '</span>';
+  }
+  function delayTag(p) {
+    var n = delayRecordsOf(p).length;
+    if (!n) return '';
+    return '<span class="tag delta">' + n + '次延期</span>';
+  }
+  function delayChipByCount(n, label) {
+    n = Math.max(1, +(n || 1));
+    var light = Math.max(36, 86 - (n - 1) * 12);
+    var fg = light < 68 ? '#fff' : '#9E1B22';
+    var border = 'hsl(357 62% ' + Math.max(28, light - 10) + '%)';
+    return '<span class="chip delay-depth" style="background:hsl(357 72% ' + light + '%);color:' + fg + ';border-color:' + border + '">' + esc(label) + '</span>';
+  }
+  function delayStatusChip(p) {
+    var n = delayRecordsOf(p).length;
+    if (!n || p.status === '取消') return '';
+    var label = n === 1 ? '延期' : n + '次延期';
+    return delayChipByCount(n, label);
+  }
+  function delayEditButton(p) {
+    if (!p) return '';
+    var k = displayStatus(p).key;
+    if (k !== 'delay' && k !== 'risk') return '';
+    return '<div class="delay-field"><span>延期管理</span><button type="button" class="btn delay-btn" data-delay-open>延期</button></div>';
+  }
   function planRange(p) {
-    if (!p.plan) return '—';
-    return fmt(p.plan);
+    return '<span class="plan-main">' + (p.plan ? fmt(p.plan) : '—') + '</span>' + delayPlanLines(p);
   }
 
   /* ---------------- 汇总数字 ---------------- */
@@ -967,7 +1662,7 @@
     D.wbs.forEach(function (w) { allTasks = allTasks.concat(flattenWbs(w).map(taskEff)); });
     var wbsDone = allTasks.filter(function (t) { return t.done === '已完成'; }).length;
     var wbsLate = allTasks.filter(function (t) { return t.late; }).length;
-    var colorDoing = D.colors.filter(function (c) { return c.done !== '已完成' && ['未启动', '取消'].indexOf(colorStatus(c)) < 0; });
+    var colorDoing = D.colors.filter(function (c) { return c.done !== '已完成' && ['未开展', '取消'].indexOf(colorStatus(c)) < 0; });
     var outDoing = D.outsourcing.filter(function (o) { return o.progress !== '完成引进' && o.progress !== '不引进'; });
     return {
       poolActive: poolActive, poolDone: poolDone, keyActive: keyActive, keyRisk: keyRisk,
@@ -993,15 +1688,19 @@
   };
   var mapDrag = null, mapSuppressClick = false;
   var state = {
-    map: { type: '', q: '', status: '', pri: '', done: '' },
-    pool: { q: '', type: '', status: '', priority: '', done: '', key: '', sort: 'risk' },
+    year: '',
+    overview: { calMonth: '', typeMonth: '', wbsMonth: '', cycleTypes: [] },
+    map: { type: '', q: '', status: '', pri: '', done: '', month: '' },
+    pool: { q: '', type: '', status: '', priority: '', done: '', key: '', sort: 'risk', col: '', dir: 1 },
     key: { q: '', type: '', pri: '', only: '', done: '', month: '', sort: 'risk' },
     out: { q: '', type: '' },
-    color: { q: '', spu: '', status: '', dept: '' },
+    color: { q: '', spu: '', status: '', dept: '', quick: '', col: 'due', dir: -1 },
     wbs: { proj: D.wbs[0] ? D.wbs[0].name : '', mode: 'list', only: 'all', month: '', closed: {} }
   };
 
   function render() {
+    refreshToday();
+    syncYearData();
     var id = (location.hash || '').replace(/^#\/?/, '') || 'overview';
     if (!VIEWS[id]) id = 'overview';
     closeDrawer();
@@ -1030,6 +1729,7 @@
       if (railNew) railNew.scrollTop = railScroll;
     }
     updateNav();
+    ensureHistorySnapshot();
     window.scrollTo({ top: 0, behavior: 'instant' in window ? 'instant' : 'auto' });
   }
 
@@ -1084,6 +1784,214 @@
     return '<span class="ov-month"><b>' + big + '</b><span>' + small + '</span></span>';
   }
 
+  function overviewCalendarEntries(mk) {
+    var entries = {};
+    var calProjects = state.year ? D_ALL.keyProjects : D.keyProjects;
+    calProjects.forEach(function (k) {
+      var w = wbsFor(k.name) || (state.year ? allWbsByName(k.name) : null);
+      if (w) {
+        var dm = delayedTaskMap(k.name);
+        flattenWbs(w).map(taskEff).forEach(function (t) {
+          if (!t.end) return;
+          if (t.notDo) return;
+          var views = dm[t.taskKey] || [];
+          var view = views.length ? views[views.length - 1] : null;
+          var date = view ? view.end : t.end;
+          if (!date || date.slice(0, 7) !== mk) return;
+          if (state.year && date.slice(0, 4) !== String(state.year)) return;
+          (entries[date] = entries[date] || []).push({
+            id: k.id, name: k.name, label: t.seq + ' ' + (t.milestone ? '⭐ ' : '') + t.name, taskSeq: t.seq, taskName: t.name,
+            done: t.done === '已完成', cls: mapKeyState(k),
+            delayed: !!view, t: t, k: k, view: view, isProject: false
+          });
+        });
+      } else {
+        var recs = delayRecordsOf(k);
+        var lastRec = recs.length ? recs[recs.length - 1] : null;
+        var date = lastRec && lastRec.plan ? lastRec.plan : k.plan;
+        if (date && state.year && date.slice(0, 4) !== String(state.year)) date = null;
+        if (date && date.slice(0, 7) === mk) {
+          (entries[date] = entries[date] || []).push({
+            id: k.id, name: k.name, label: '项目节点', taskSeq: '—', taskName: '项目节点',
+            done: k.done === '已完成', cls: mapKeyState(k),
+            delayed: !!lastRec, k: k, view: null, isProject: true
+          });
+        }
+      }
+    });
+    Object.keys(entries).forEach(function (d) {
+      entries[d].sort(function (a, b) {
+        var c = String(a.name).localeCompare(String(b.name), 'zh');
+        return c || String(a.label).localeCompare(String(b.label), 'zh');
+      });
+    });
+    return entries;
+  }
+
+  function openCalendarDayModal(date) {
+    var entries = overviewCalendarEntries(date.slice(0, 7))[date] || [];
+    var p = parse(date);
+    var title = p ? (p.getFullYear() + '年' + (p.getMonth() + 1) + '月' + p.getDate() + '日') : date;
+    var h = '<div class="cal-modal-meta"><b>' + esc(title) + '</b><span>共 ' + entries.length + ' 项任务</span></div>';
+    h += '<div class="cal-edit-hint">实际完成、状态、完成情况可直接编辑，修改后同步更新 WBS 进度</div>';
+    h += '<div class="table-scroll"><table class="tbl cal-day-table"><thead><tr><th>产品 / 项目</th><th>序号</th><th>任务</th><th>责任部门</th><th>工时</th><th>计划时间</th><th>实际完成</th><th>状态</th><th>完成情况</th></tr></thead><tbody>';
+    if (!entries.length) h += '<tr><td colspan="9"><div class="empty">当天没有任务</div></td></tr>';
+    entries.forEach(function (e) {
+      if (e.isProject) {
+        var k = e.k;
+        h += '<tr>';
+        h += '<td class="name">' + esc(k.name) + ' ' + displayStatusChip(k) + '</td><td class="num faint">—</td><td class="t-name">项目节点</td><td class="muted">' + esc(k.owner || '—') + '</td><td class="num">—</td>';
+        h += '<td class="num" style="font-size:10.5px">' + fmt(k.plan) + '</td><td class="num faint">' + fmt(k.actual) + '</td><td>' + displayStatusChip(k) + '</td><td>' + doneTag(k.done) + '</td></tr>';
+      } else {
+        var t = e.t;
+        var planStart = e.view ? e.view.start : t.start;
+        var planEnd = e.view ? e.view.end : t.end;
+        var days = e.view ? e.view.days : t.days;
+        var isDone = t.done === '已完成';
+        h += '<tr>';
+        h += '<td class="name">' + esc(e.k.name) + ' ' + displayStatusChip(e.k) + '</td><td class="num faint">' + esc(t.seq) + '</td><td class="t-name">' + (t.milestone ? '⭐ ' : '') + esc(t.name) + (e.view ? ' ' + delayChipByCount((delayRecordsOf(e.k).length || e.view.seq), e.view.seq + '次延期') : '') + '</td>';
+        h += '<td class="muted" style="font-size:10.5px">' + esc(t.dept || '—') + '</td><td class="num">' + (days == null ? '—' : days) + '</td>';
+        h += '<td class="num" style="font-size:10.5px">' + fmt(planStart) + '<span class="faint"> → </span>' + fmt(planEnd) + '</td>';
+        h += '<td><input class="date-in" type="date" value="' + esc(t.actual || '') + '" data-wbsactual="' + esc(t.taskKey) + '" title="点击选择实际完成日期"></td>';
+        h += '<td class="nowrap">' + statusSelectHtml(t) + '</td>';
+        h += '<td><button class="done-toggle ' + (isDone ? 'on' : '') + '" data-wbsdone="' + esc(t.taskKey) + '"' + (t.notDo ? ' disabled' : '') + '><span class="box"></span>' + (isDone ? '已完成' : '未完成') + '</button></td></tr>';
+      }
+    });
+    h += '</tbody></table></div>';
+    openModal('当日任务清单', h);
+    var modal = document.querySelector('.modal');
+    if (modal) modal.classList.add('wide');
+    bindCalendarDayModal(date);
+  }
+
+  function refreshCalendarDayModal(date) {
+    var y = window.scrollY;
+    render();
+    window.scrollTo(0, y);
+    openCalendarDayModal(date);
+  }
+
+  function bindCalendarDayModal(date) {
+    var body = $('#modalBody');
+    if (!body) return;
+    $$('[data-wbsdone]', body).forEach(function (b) {
+      b.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        var key = this.getAttribute('data-wbsdone');
+        var nowDone = this.classList.contains('on') ? '未完成' : '已完成';
+        setOV('wbs', key, { done: nowDone, actual: nowDone === '已完成' ? TODAY : null });
+        syncWbsCompletionForTask(key, true);
+        toast(nowDone === '已完成' ? '已标记完成，WBS 已同步' : '已恢复为未完成，WBS 已同步');
+        refreshCalendarDayModal(date);
+      });
+    });
+    $$('[data-wbsstatus]', body).forEach(function (sel) {
+      sel.addEventListener('click', function (ev) { ev.stopPropagation(); });
+      sel.addEventListener('change', function (ev) {
+        ev.stopPropagation();
+        var key = this.getAttribute('data-wbsstatus');
+        var want = this.value === 'notdo';
+        var cur = null;
+        D.wbs.forEach(function (w) {
+          w.phases.forEach(function (ph) {
+            ph.tasks.forEach(function (x) { if (x.taskKey === key) cur = taskEff(x); });
+          });
+        });
+        if (cur && !!cur.notDo !== want) {
+          toggleNotDo(key);
+          syncWbsCompletionForTask(key, true);
+          toast('任务状态已更新，WBS 已同步');
+        }
+        refreshCalendarDayModal(date);
+      });
+    });
+    $$('[data-wbsactual]', body).forEach(function (inp) {
+      inp.addEventListener('click', function (ev) { ev.stopPropagation(); });
+      inp.addEventListener('change', function () {
+        var key = this.getAttribute('data-wbsactual');
+        var v = this.value.trim();
+        if (v && !/^\d{4}-\d{2}-\d{2}$/.test(v)) { toast('请输入 YYYY-MM-DD 格式的日期'); this.value = this.defaultValue; return; }
+        setOV('wbs', key, { actual: v || null });
+        if (v) setOV('wbs', key, { done: '已完成' });
+        syncWbsCompletionForTask(key, true);
+        toast(v ? '实际完成日期已更新，WBS 已同步' : '已清除实际完成日期，WBS 已同步');
+        refreshCalendarDayModal(date);
+      });
+    });
+  }
+
+  
+function renderOverviewCalendar() {
+    var cur = currentMonthKey();
+    var mk = state.overview.calMonth || cur;
+    if (!/^\d{4}-\d{2}$/.test(mk)) mk = cur;
+    var y = +mk.slice(0, 4), mo = +mk.slice(5, 7);
+    var first = new Date(y, mo - 1, 1);
+    var offset = (first.getDay() + 6) % 7;
+    var days = new Date(y, mo, 0).getDate();
+    var entries = overviewCalendarEntries(mk);
+    var week = ['一', '二', '三', '四', '五', '六', '日'];
+    var h = '<div class="panel ov-calendar"><div class="panel-head"><div class="ph-l"><h3>重点项目日历</h3></div>';
+    h += '<div class="cal-nav"><button class="cal-nav-btn" data-calnav="prev">‹</button><b>' + y + '年' + mo + '月</b><button class="cal-nav-btn" data-calnav="next">›</button><button class="cal-nav-btn cal-today" data-calnav="today">本月</button></div></div>';
+    h += '<div class="cal-grid"><div class="cal-dow">' + week.map(function (w) { return '<span>' + w + '</span>'; }).join('') + '</div>';
+    var total = Math.ceil((offset + days) / 7) * 7;
+    for (var i = 0; i < total; i++) {
+      var day = i - offset + 1;
+      if (day < 1 || day > days) { h += '<div class="cal-cell outside"></div>'; continue; }
+      var ds = mk + '-' + pad(day);
+      var list = entries[ds] || [];
+      var weekend = (i % 7) >= 5;
+      h += '<div class="cal-cell' + (ds === TODAY ? ' today' : '') + (weekend ? ' weekend' : '') + '" data-caldate="' + esc(ds) + '"><div class="cal-day"><b>' + day + '</b>' + (list.length ? '<em>' + list.length + '</em>' : '') + '</div><div class="cal-items">';
+      list.slice(0, 2).forEach(function (it) {
+        h += '<button type="button" class="cal-entry ' + it.cls + (it.done ? ' has-check' : '') + '" title="' + esc(it.name + ' · ' + it.label + (it.delayed ? ' · 延期计划' : '')) + '"><span class="ce-project">' + (it.done ? '<i class="ce-check">✓</i>' : '') + esc(it.name) + '</span><span class="ce-task">' + esc(it.label) + '</span></button>';
+      });
+      if (list.length > 2) h += '<span class="cal-more">+' + (list.length - 2) + ' 项 · 点击查看全部</span>';
+      h += '</div></div>';
+    }
+    h += '</div></div>';
+    return h;
+  }
+
+  function renderOverviewMapPanel() {
+    var months = D.meta.months || [];
+    var projects = D.keyProjects || [];
+    var cur = currentMonthKey();
+    var idx = months.findIndex(function (m) { return m.key === cur; });
+    if (idx < 0) idx = 0;
+    var focus = [months[idx - 1], months[idx], months[idx + 1]].filter(Boolean);
+    var focusH = '';
+    focus.forEach(function (m) {
+      var items = projects.filter(function (k) { return monthKeyOf(k.plan) === m.key; }).map(function (k) {
+        return { k: k, clone: false };
+      });
+      projects.forEach(function (k) {
+        var di = mapDelayInfo(k);
+        if (di && monthKeyOf(di.plan) === m.key) items.push({ k: k, clone: true, count: di.count, plan: di.plan });
+      });
+      focusH += '<div class="ovm-month"><b>' + m.label + '</b>';
+      if (!items.length) focusH += '<span class="faint" style="font-size:10px">无项目</span>';
+      else {
+        var groups = {};
+        items.forEach(function (it) {
+          var t = it.k.type || '未分类';
+          (groups[t] = groups[t] || []).push(it);
+        });
+        Object.keys(groups).forEach(function (t) {
+          focusH += '<div class="ovm-type"><span class="ovm-type-tag">' + esc(t) + '</span><div class="ovm-chips">' + groups[t].map(function (it) {
+            var k = it.k;
+            if (it.clone) {
+              var ctip = k.name + ' · 延期分身\n延期 ' + it.count + ' 次\n延期后计划完成 ' + fmt(it.plan);
+              return '<span class="ovm-chip delay-clone" title="' + esc(ctip) + '">' + esc(k.name) + '<span class="map-clone-badge">' + (it.count > 99 ? '99+' : it.count) + '</span></span>';
+            }
+            return '<span class="ovm-chip ' + mapKeyState(k) + '" title="' + esc(k.name + ' · ' + fmt(k.plan)) + '">' + esc((k.done === '已完成' ? '✓ ' : '') + k.name) + '</span>';
+          }).join('') + '</div></div>';
+        });
+      }
+      focusH += '</div>';
+    });
+    return '<div class="panel ov-map-panel"><div class="panel-head"><div class="ph-l"><h3>年度 MAP</h3></div></div><div class="panel-body"><div class="ovm-focus">' + focusH + '</div></div></div>';
+  }
+
   function renderOvMonthPanel() {
     var months = D.meta.months || [];
     if (!months.length) return '';
@@ -1091,71 +1999,171 @@
     var cur = currentMonthKey();
     var curDate = parse(cur + '-01');
     var nextKey = curDate ? iso(addMonthsDate(curDate, 1)).slice(0, 7) : cur;
-    var chartMonths = months.filter(function (m) { return m.key <= nextKey; });
+    var chartMonths = state.year ? months.slice() : months.filter(function (m) { return m.key <= nextKey; });
     if (!chartMonths.length) chartMonths = months;
     var data = chartMonths.map(function (m) {
       var planned = projects.filter(function (k) { return monthKeyOf(k.plan) === m.key; });
       var done = planned.filter(function (k) { return k.done === '已完成'; }).length;
       var actual = done;
-      return { key: m.key, label: m.label, planned: planned.length, done: done, actual: actual, rate: planned.length ? Math.round(done / planned.length * 100) : 0, doneItems: planned.filter(function (k) { return k.done === '已完成'; }), pendingItems: planned.filter(function (k) { return k.done !== '已完成'; }) };
+      var onTimeItems = planned.filter(function (k) { return k.done === '已完成' && k.actual && k.plan && k.actual <= k.plan; });
+      var onTime = onTimeItems.length;
+      return { key: m.key, label: m.label, planned: planned.length, done: done, actual: actual, onTime: onTime, rate: planned.length ? Math.round(done / planned.length * 100) : 0, onTimeRate: planned.length ? Math.round(onTime / planned.length * 100) : 0, doneItems: planned.filter(function (k) { return k.done === '已完成'; }), onTimeItems: onTimeItems, pendingItems: planned.filter(function (k) { return k.done !== '已完成'; }) };
     });
     var W = 760, H = 300, L = 30, R = 16, T = 20, B = 34, cw = W - L - R, ch = H - T - B;
-    var maxC = Math.max(1, data.reduce(function (a, d) { return Math.max(a, d.planned, d.actual); }, 0));
+    var maxC = Math.max(1, data.reduce(function (a, d) { return Math.max(a, d.planned, d.actual, d.onTime); }, 0));
     var step = cw / data.length;
-    var bars = '', pts = '', dots = '';
+    var bars = '', pts = '', ptsOn = '', dots = '', odots = '';
     for (var g = 0; g <= 2; g++) {
       var gy = T + ch - ch * g / 2;
       bars += '<line x1="' + L + '" y1="' + gy + '" x2="' + (W - R) + '" y2="' + gy + '" stroke="#EAE6DC"></line>';
     }
     data.forEach(function (d, i) {
-      var x = L + i * step, bw = Math.max(3, step * 0.24);
-      var px = x + step * 0.16;
-      var ph = d.planned / maxC * ch, ah = d.actual / maxC * ch;
+      var x = L + i * step, bw = Math.max(3, step * 0.21);
+      var px = x + step * 0.15;
+      var ph = d.planned / maxC * ch, ah = d.actual / maxC * ch, oh = d.onTime / maxC * ch;
       var doneNames = d.doneItems.map(function (k) { return k.name; }).join('、') || '无';
       var pendingNames = d.pendingItems.map(function (k) { return k.name; }).join('、') || '无';
+      var onTimeNames = d.onTimeItems.map(function (k) { return k.name; }).join('、') || '无';
       var pTip = d.label + ' 计划完成：' + d.planned + ' 项\n已完成：' + d.done + ' 项（' + doneNames + '）\n未完成：' + d.pendingItems.length + ' 项（' + pendingNames + '）';
       var aTip = d.label + ' 实际完成：' + d.actual + ' 项\n已完成项目：' + doneNames;
+      var oTip = d.label + ' 按时完成：' + d.onTime + ' 项\n按时完成率：' + d.onTimeRate + '%\n按时完成项目：' + onTimeNames;
       var rTip = d.label + ' 完成率：' + d.rate + '%（' + d.done + '/' + d.planned + '）\n已完成：' + doneNames + '\n未完成：' + pendingNames;
+      var overlap = d.rate === d.onTimeRate;
+      var cTip = d.label + ' 完成率：' + d.rate + '%（' + d.done + '/' + d.planned + '）\n按时完成率：' + d.onTimeRate + '%\n完成项目：' + doneNames + '\n按时完成项目：' + onTimeNames + '\n未完成项目：' + pendingNames;
       bars += '<rect data-ovm="' + esc(pTip) + '" x="' + px + '" y="' + (T + ch - ph) + '" width="' + bw + '" height="' + ph + '" fill="#8FA3B8"><title>' + esc(pTip) + '</title></rect>';
       bars += '<rect data-ovm="' + esc(aTip) + '" x="' + (px + bw + 2) + '" y="' + (T + ch - ah) + '" width="' + bw + '" height="' + ah + '" fill="#107C10"><title>' + esc(aTip) + '</title></rect>';
+      bars += '<rect data-ovm="' + esc(oTip) + '" x="' + (px + 2 * (bw + 2)) + '" y="' + (T + ch - oh) + '" width="' + bw + '" height="' + oh + '" fill="#0078D4"><title>' + esc(oTip) + '</title></rect>';
       var cy = T + ch - d.rate / 100 * ch;
+      var oy = T + ch - d.onTimeRate / 100 * ch;
       pts += (i ? ' ' : '') + (x + step / 2) + ',' + cy;
-      dots += '<circle data-ovm="' + esc(rTip) + '" cx="' + (x + step / 2) + '" cy="' + cy + '" r="2.6" fill="#CA5010"><title>' + esc(rTip) + '</title></circle>';
+      ptsOn += (i ? ' ' : '') + (x + step / 2) + ',' + oy;
+      dots += '<circle data-ovm="' + esc(overlap ? cTip : rTip) + '" cx="' + (x + step / 2) + '" cy="' + cy + '" r="2.6" fill="#CA5010"><title>' + esc(overlap ? cTip : rTip) + '</title></circle>';
+      odots += '<circle data-ovm="' + esc(overlap ? cTip : oTip) + '" cx="' + (x + step / 2) + '" cy="' + oy + '" r="7" fill="transparent" pointer-events="all"><title>' + esc(overlap ? cTip : oTip) + '</title></circle>' +
+        '<circle cx="' + (x + step / 2) + '" cy="' + oy + '" r="2.4" fill="#F2C811" pointer-events="none"></circle>';
       bars += '<text x="' + (x + step / 2) + '" y="' + (H - 8) + '" font-size="9.5" text-anchor="middle" fill="#4B4A47">' + d.label.slice(2) + '</text>';
     });
     var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="重点项目月度完成情况">' + bars +
-      '<polyline points="' + pts + '" fill="none" stroke="#CA5010" stroke-width="1.8"></polyline>' + dots +
+      '<polyline points="' + ptsOn + '" fill="none" stroke="#F2C811" stroke-width="1.8" stroke-dasharray="5 4"></polyline>' +
+      '<polyline points="' + pts + '" fill="none" stroke="#CA5010" stroke-width="1.8"></polyline>' + dots + odots +
       '<text x="' + (L - 4) + '" y="' + (T + 4) + '" font-size="9.5" text-anchor="end" fill="#4B4A47">' + maxC + '</text>' +
       '<text x="' + (L - 4) + '" y="' + (T + ch) + '" font-size="9.5" text-anchor="end" fill="#4B4A47">0</text></svg>';
 
-    var idx = months.findIndex(function (m) { return m.key === cur; });
-    if (idx < 0) idx = 0;
-    var focus = [months[idx - 1], months[idx], months[idx + 1]].filter(Boolean);
-    var focusH = '';
-    focus.forEach(function (m) {
-      var items = projects.filter(function (k) { return monthKeyOf(k.plan) === m.key; });
-      focusH += '<div class="ovm-month"><b>' + m.label + '</b>';
-      if (!items.length) focusH += '<span class="faint" style="font-size:10px">无项目</span>';
-      else {
-        var groups = {};
-        items.forEach(function (k) { var t = k.type || '未分类'; (groups[t] = groups[t] || []).push(k); });
-        Object.keys(groups).forEach(function (t) {
-          focusH += '<div class="ovm-type"><span class="ovm-type-tag">' + esc(t) + '</span><div class="ovm-chips">' + groups[t].map(function (k) {
-            return '<span class="ovm-chip ' + mapKeyState(k) + '" title="' + esc(k.name + ' · ' + fmt(k.plan)) + '">' + esc((k.done === '已完成' ? '✓ ' : '') + k.name) + '</span>';
-          }).join('') + '</div></div>';
-        });
-      }
-      focusH += '</div>';
-    });
-    return '<div class="ovm-row">' +
-      '<div class="panel ov-month-panel"><div class="panel-head"><div class="ph-l"><h3>重点项目月度完成情况</h3><span class="ph-sub">柱形为计划 / 实际完成项目数，折线为完成率</span></div></div><div class="panel-body"><div class="ovm-chart">' +
-      '<div class="legend" style="margin-bottom:2px"><span><i style="background:#8FA3B8"></i>计划完成</span><span><i style="background:#107C10"></i>实际完成</span><span><i style="background:#CA5010"></i>完成率</span></div>' + svg +
-      '<div class="ovm-tip" hidden></div></div></div></div>' +
-      '<div class="panel ov-map-panel"><div class="panel-head"><div class="ph-l"><h3>年度 MAP</h3></div></div><div class="panel-body"><div class="ovm-focus">' + focusH + '</div></div></div>' +
-      '</div>';
+    var curKey = currentMonthKey();
+    var curIdx = data.findIndex(function (d) { return d.key === curKey; });
+    var curStat = curIdx >= 0 ? data[curIdx] : null;
+    var prevStat = curIdx > 0 ? data[curIdx - 1] : null;
+    var rateDelta = curStat && prevStat ? curStat.onTimeRate - prevStat.onTimeRate : null;
+    var rateTxt = curStat ? curStat.onTimeRate + '%' : '—';
+    var deltaTxt = rateDelta == null ? '— 环比上月' : rateDelta > 0 ? '↑ 环比上月增长 ' + rateDelta + '%' : rateDelta < 0 ? '↓ 环比上月下降 ' + Math.abs(rateDelta) + '%' : '→ 环比上月持平';
+    return '<div class="panel ov-month-panel"><div class="panel-head"><div class="ph-l"><h3>重点项目月度完成情况</h3><span class="ph-sub">柱形为计划 / 实际 / 按时完成项目数，实线为完成率，虚线为按时完成率</span></div><div class="ov-rate-kpi"><span>本月按时完成率</span><b>' + rateTxt + '</b><em class="' + (rateDelta > 0 ? 'up' : rateDelta < 0 ? 'down' : '') + '">' + deltaTxt + '</em></div></div><div class="panel-body"><div class="ovm-chart"><div class="legend" style="margin-bottom:2px"><span><i style="background:#8FA3B8"></i>计划完成</span><span><i style="background:#107C10"></i>实际完成</span><span><i style="background:#0078D4"></i>按时完成</span><span><i style="background:#CA5010"></i>完成率</span><span><i style="background:none;border-top:2px dashed #F2C811;height:0;border-radius:0"></i>按时完成率</span></div>' + svg + '<div class="ovm-tip" hidden></div></div></div></div>';
   }
 
-  /* ---------------- 页面：总览 ---------------- */
+  function ovTypeData() {
+    var months = D.meta.months || [];
+    var projects = D.keyProjects || [];
+    var typeMonth = state.overview.typeMonth || '';
+    var list = projects.filter(function (k) { return !typeMonth || monthKeyOf(k.plan) === typeMonth; });
+    var order = ['原料替代', '新产品开发', '性能优化', '行业应用/大客户', '配件', '呆滞料处理'];
+    var count = {};
+    list.forEach(function (k) { var t = k.type || '未分类'; count[t] = (count[t] || 0) + 1; });
+    var names = Object.keys(count).sort(function (a, b) {
+      var c = count[b] - count[a];
+      if (c) return c;
+      return (order.indexOf(a) < 0 ? 99 : order.indexOf(a)) - (order.indexOf(b) < 0 ? 99 : order.indexOf(b));
+    });
+    var colors = ['#0078D4', '#8764B8', '#107C10', '#CA5010', '#8A8886', '#00B7C3', '#8E562E'];
+    var label = typeMonth ? ((months.filter(function (m) { return m.key === typeMonth; })[0] || {}).label || typeMonth) : '全部月份';
+    return { months: months, typeMonth: typeMonth, list: list, count: count, names: names, colors: colors, total: list.length, label: label };
+  }
+
+  var OV_TYPE_COLORS = {
+    '新产品开发': '#0078D4', '性能优化': '#8764B8', '原料替代': '#107C10',
+    '行业应用/大客户': '#CA5010', '配件': '#8A8886', '呆滞料处理': '#8E562E'
+  };
+  function ovTypeColor(t, i) {
+    return OV_TYPE_COLORS[t] || ['#0078D4', '#8764B8', '#107C10', '#CA5010', '#8A8886', '#00B7C3', '#8E562E'][i % 7];
+  }
+
+  function renderOvTypePanel() {
+    var d = ovTypeData();
+    var acc = 0;
+    var segs = d.names.map(function (t, i) {
+      var p = d.total ? d.count[t] / d.total * 100 : 0;
+      var pct = Math.round(p);
+      var seg = '<circle class="ov-donut-seg" cx="50" cy="50" r="40" fill="none" stroke="' + ovTypeColor(t, i) + '" stroke-width="16" pathLength="100" stroke-dasharray="' + p + ' ' + (100 - p) + '" stroke-dashoffset="' + (-acc) + '" transform="rotate(-90 50 50)" data-type="' + esc(t) + '" data-count="' + d.count[t] + '" data-pct="' + pct + '"><title>' + esc(t + ' · ' + d.count[t] + ' 项 · ' + pct + '%') + '</title></circle>';
+      acc += p;
+      return seg;
+    }).join('');
+    var donut = '<div class="ov-type-donut-box"><svg class="ov-type-donut-svg" viewBox="0 0 100 100" role="img" aria-label="项目类型占比"><circle cx="50" cy="50" r="40" fill="none" stroke="var(--surface-2)" stroke-width="16"></circle>' + segs + '</svg><div class="ov-type-donut-center"><b>' + d.total + '</b><span>项目</span></div><div class="ov-type-donut-tip" id="ovTypeTip" hidden></div></div>';
+    var legend = d.names.map(function (t, i) {
+      var p = d.total ? Math.round(d.count[t] / d.total * 100) : 0;
+      return '<div><i style="background:' + ovTypeColor(t, i) + '"></i><span>' + esc(t) + '</span><b>' + d.count[t] + ' 项</b><em>' + p + '%</em></div>';
+    }).join('') || '<span class="faint" style="font-size:10px">暂无数据</span>';
+    var opts = '<option value="">全部月份</option>' + d.months.map(function (m) {
+      return '<option value="' + m.key + '"' + (d.typeMonth === m.key ? ' selected' : '') + '>' + m.label + '</option>';
+    }).join('');
+    return '<div class="panel ov-type-panel"><div class="panel-head"><div class="ph-l"><h3>项目类型占比</h3></div><div class="ov-month-filter"><label>月份</label><select id="ov-type-month">' + opts + '</select></div></div><div class="panel-body ov-type-share"><div class="ov-type-donut-wrap">' + donut + '<div class="ov-type-legend">' + legend + '</div></div></div></div>';
+  }
+
+  function cycleStageStat(values) {
+    var arr = (values || []).filter(function (n) { return n != null; });
+    if (!arr.length) return { min: null, max: null, avg: null };
+    return {
+      min: Math.min.apply(null, arr),
+      max: Math.max.apply(null, arr),
+      avg: Math.round(arr.reduce(function (a, b) { return a + b; }, 0) / arr.length)
+    };
+  }
+
+  function renderProductCyclePanel() {
+    var projects = allCycleProjects();
+    var order = ['原料替代', '新产品开发', '性能优化', '行业应用/大客户', '配件', '呆滞料处理'];
+    var allTypes = uniq(projects.map(function (p) { return p.type || '未分类'; })).sort(function (a, b) {
+      var ia = order.indexOf(a), ib = order.indexOf(b);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b, 'zh');
+    });
+    var selected = state.overview.cycleTypes || [];
+    var filtered = projects.filter(function (p) { return msHas(p.type || '未分类', selected); });
+    var metrics = [
+      { key: 'product', label: '产品开发周期', short: '产品开发', fn: productDevCycle },
+      { key: 'small', label: '小试周期', short: '小试', fn: projectSmallCycle },
+      { key: 'pilot', label: '中试周期', short: '中试', fn: projectPilotCycle }
+    ].map(function (m) {
+      return Object.assign({ key: m.key, label: m.label, short: m.short }, cycleStageStat(filtered.map(m.fn).filter(function (n) { return n != null; })));
+    });
+    var cards = '<div class="ov-cycle-metric-grid">' + metrics.map(function (m) {
+      return '<div class="ov-cycle-metric-card ov-cycle-metric-' + m.key + '" data-act="open-cycle-dim" data-dim="' + m.key + '" role="button" tabindex="0">' +
+        '<div class="ov-cycle-metric-title">' + m.label + '</div>' +
+        '<div class="ov-cycle-metric-range"><span>最长 <b>' + (m.max == null ? '—' : m.max) + '</b>Max</span><i>/</i><span>最短 <b>' + (m.min == null ? '—' : m.min) + '</b>Min</span></div>' +
+        '<div class="ov-cycle-metric-avg">平均 <b>' + (m.avg == null ? '—' : m.avg) + ' 天</b></div>' +
+        '</div>';
+    }).join('') + '</div>';
+    var filter = multiField('ov-cycle-type', '全部类型', allTypes.map(function (t) { return [t, t]; }), selected);
+    return '<div class="panel ov-cycle-panel"><div class="panel-head"><div class="ph-l"><h3>周期</h3></div><div class="ph-r ov-cycle-filter">' + filter + resetBtn('cycle') + '</div></div><div class="panel-body ov-cycle-body">' + cards + '</div></div>';
+  }
+function renderMonthlyWbsProgressPanel() {
+    var months = D.meta.months || [];
+    if (!months.length) return '';
+    var cur = currentMonthKey();
+    var wm = state.overview.wbsMonth;
+    if (!wm || !months.some(function (m) { return m.key === wm; })) {
+      wm = months.some(function (m) { return m.key === cur; }) ? cur : months[0].key;
+    }
+    state.overview.wbsMonth = wm;
+    var rows = monthTaskRows(wm).filter(function (r) { return !r.t.notDo; });
+    var total = rows.length;
+    var done = rows.filter(function (r) { return r.t.done === '已完成'; }).length;
+    var open = total - done;
+    var risk = rows.filter(function (r) { return r.t.done !== '已完成' && taskRisk(r.t); }).length;
+    var rate = total ? Math.round(done / total * 100) : 0;
+    var label = (months.filter(function (m) { return m.key === wm; })[0] || {}).label || wm;
+    var opts = months.map(function (m) {
+      return '<option value="' + m.key + '"' + (wm === m.key ? ' selected' : '') + '>' + m.label + '</option>';
+    }).join('');
+    return '<div class="panel ov-progress-panel"><div class="panel-head"><div class="ph-l"><h3>月度 WBS 完成进度</h3></div><div class="ov-month-filter"><label>月份</label><select id="ov-wbs-month">' + opts + '</select></div></div><div class="panel-body"><div class="ov-progress-wrap"><div class="ov-progress-donut" style="background:conic-gradient(#0078D4 0 ' + rate + '%, #EDEBE9 ' + rate + '% 100%)"><div><b>' + rate + '%</b><span>' + esc(label) + '</span></div></div><div class="ov-progress-stats"><div><span>已完成</span><b>' + done + ' / ' + total + '</b></div><div><span>未完成</span><b>' + open + '</b></div><div><span>延期</span><b>' + risk + '</b></div></div></div></div></div>';
+  }
+
+  
   function viewOverview() {
     var c = counts();
     var all = c.allTasks.length;
@@ -1190,7 +2198,7 @@
 
     var colorDone = D.colors.filter(function (x) { return x.done === '已完成'; }).length;
     var colorDoing = D.colors.filter(function (x) { return x.done !== '已完成' && colorStatus(x) === '正常'; }).length;
-    var colorPaused = D.colors.filter(function (x) { return x.done !== '已完成' && colorStatus(x) === '未启动'; }).length;
+    var colorPaused = D.colors.filter(function (x) { return x.done !== '已完成' && colorStatus(x) === '未开展'; }).length;
     var colorOff = D.colors.length - colorDone - colorDoing - colorPaused;
     var colorPct = pct(colorDone, D.colors.length);
     var colorDoingPct = pct(colorDone + colorDoing, D.colors.length);
@@ -1211,8 +2219,11 @@
       return info && info.kind === 'window';
     }).length;
     var keyMonth = D.keyProjects.filter(function (k) {
-      return k.done !== '已完成' && k.status !== '取消' && k.plan && k.plan.slice(0, 7) === curM;
+      if (k.done === '已完成' || k.status === '取消') return false;
+      var eff = lastDelayPlanOf(k) || k.plan;
+      return !!(eff && eff.slice(0, 7) === curM);
     }).length;
+    var pcycle = productCycleStats(allCycleProjects());
 
     var risks = collectRisks();
     var keyRisks = risks.filter(function (r) { return r.kind === '重点'; });
@@ -1231,6 +2242,28 @@
       if (pa !== pb) return pa.localeCompare(pb);
       return String(a.plan || '').localeCompare(String(b.plan || ''));
     });
+
+    var keyProgressRow = function (k, i) {
+      var w = wbsFor(k.name);
+      var st = w ? wbsStats(w) : null;
+      var risk = keyRiskInfo(k);
+      var d = leftDays(k);
+      var row = '<div class="mini-row key-row" data-act="open-key" data-id="' + k.id + '" style="cursor:pointer">';
+      row += '<span class="mr-idx">' + pad(i + 1) + '</span>';
+      row += ovMonthHtml(k.plan);
+      row += '<div class="mr-main"><div class="mr-name">' + esc(k.name) + typeTag(k.type) + personTag(k.owner) +
+        (k.priority ? tag(k.priority, k.priority === 'P0' ? 'rust' : k.priority === 'P1' ? 'amber' : 'gray') : '') + '</div>';
+      row += '<div class="mr-sub"><span class="mr-sub-base">' + (st ? 'WBS ' + st.pct + '% · ' + st.done + '/' + st.total + ' 任务' : esc(k.phase || '未建立 WBS')) + '</span>' +
+        (st && st.next ? '<span class="mr-next"><i>下一任务</i>' + esc(st.next.name) + ' · ' + fmt(st.next.start) + '</span>' : '') + '</div>';
+      if (st) {
+        row += '<div class="kc-prog" style="margin-top:7px"><div class="bar thin"><i class="' + (st.late ? 'delay' : '') + '" style="width:' + st.pct + '%"></i></div><b style="font-size:10px;color:var(--faint)">' + st.pct + '%</b></div>';
+      }
+      row += '</div>';
+      row += '<div class="mr-right"><div class="ov-statusline">' + stateChip(k) + '<span class="plan-chip">计划完成 ' + fmt(k.plan) + '</span></div>';
+      row += '<span class="mr-days ' + (risk ? 'hot' : '') + '">' + (d == null ? '' : (d < 0 ? '延期 ' + Math.abs(d) + ' 天' : '剩 ' + d + ' 天')) + '</span></div>';
+      row += '</div>';
+      return row;
+    };
 
     var riskRow = function (r, i) {
       var daysTxt = r.days == null ? '—' : (r.days < 0 ? '延期 ' + Math.abs(r.days) + ' 天' : '剩 ' + r.days + ' 天');
@@ -1252,55 +2285,46 @@
         '<div class="mr-right"><div class="ov-statusline">' + statusChip + '<span class="plan-chip">' + planLabel + fmt(r.plan) + '</span></div>' +
         '<span class="mr-days hot">' + daysTxt + '</span></div></div>';
     };
+    var keyById = {};
+    D.keyProjects.forEach(function (k) { keyById[k.id] = k; });
+    var keyRiskHtml = keyRisks.map(function (r, i) {
+      var k = keyById[r.id] || D.keyProjects.filter(function (x) { return x.name === r.name; })[0];
+      return k ? keyProgressRow(k, i) : riskRow(r, i);
+    }).join('');
     var emptyGroup = '<div class="empty"><b>当前没有相关风险项</b></div>';
 
     var h = '';
     h += '<div class="overview-hero" data-act="goto-pool">';
-    h += '<div class="oh-l"><h2>26-27年总项目池</h2></div>';
+    h += '<div class="oh-l"><h2>总项目池</h2></div>';
     h += '<div class="oh-r">';
     h += '<div><span>项目总数</span><b>' + D.pool.length + '<em>项</em></b></div>';
     h += '<div><span>已完成</span><b>' + poolDone + '<em>项</em></b></div>';
     h += '<div><span>完成率</span><b>' + poolRate + '<em>%</em></b></div>';
     h += '</div></div>';
 
-    h += '<div class="kpis">';
+    h += '<div class="kpis overview-kpis">';
     h += kpi('重点项目总数', keyTotal, '项', 'info', '01', '占项目池 ' + keyTotal + ' / ' + D.pool.length + ' · ' + pct(keyTotal, D.pool.length) + '%', 'goto-key', '', '', '');
     h += kpi('未完成', keyOpen, '项', 'warm', '02', '占重点项目 ' + pct(keyOpen, keyTotal) + '%', 'goto-key', '', '', 'open');
     h += kpi('延期风险项目总数', keyWindow, '项', 'ok', '03', '7 天内到期 ' + keyWindow + ' 项', 'goto-key', 'risk', '');
     h += kpi('已延期项目总数', keyDelayed, '项', 'warn', '04', '占重点项目 ' + pct(keyDelayed, keyTotal) + '%', 'goto-key', 'delay', '');
     h += kpi('本月重点关注', keyMonth, '项', 'mute', '05', '本月 WBS 任务 ' + monthTasks.length + ' 条', 'goto-key', '', 'current');
+    h += kpi('平均开发周期', pcycle.avg, '天', 'info', '06', '最长 ' + (pcycle.max == null ? '—' : pcycle.max + ' 天') + ' · 最短 ' + (pcycle.min == null ? '—' : pcycle.min + ' 天'), 'open-product-cycle');
     h += '</div>';
 
-    h += renderOvMonthPanel();
+    h += '<div class="ov-month-row">' + renderOvMonthPanel() + '<div class="ov-type-col">' + renderProductCyclePanel() + renderOvTypePanel() + '</div></div>';
+    h += '<div class="ov-top-row">' + renderOverviewCalendar() + '<div class="ov-right-col">' + renderOverviewMapPanel() + renderMonthlyWbsProgressPanel() + '</div></div>';
     h += '<div class="grid-2">';
     h += '<div class="panel"><div class="panel-head"><div class="ph-l"><h3>重点项目推进</h3><span class="ph-sub">仅展示未完成 · 共 ' + keyList.length + ' 项 · 滚动查看全部</span></div><button class="panel-link" data-nav="key">全部重点项目 →</button></div><div class="panel-body tight"><div class="key-scroll">';
     if (!keyList.length) h += '<div class="empty"><b>暂无未完成重点项目</b></div>';
     keyList.forEach(function (k, i) {
-      var w = wbsFor(k.name);
-      var st = w ? wbsStats(w) : null;
-      var risk = keyRiskInfo(k);
-      var d = leftDays(k);
-      h += '<div class="mini-row key-row" data-act="open-key" data-id="' + k.id + '" style="cursor:pointer">';
-      h += '<span class="mr-idx">' + pad(i + 1) + '</span>';
-      h += ovMonthHtml(k.plan);
-      h += '<div class="mr-main"><div class="mr-name">' + esc(k.name) + typeTag(k.type) + personTag(k.owner) +
-        (k.priority ? tag(k.priority, k.priority === 'P0' ? 'rust' : k.priority === 'P1' ? 'amber' : 'gray') : '') + '</div>';
-      h += '<div class="mr-sub"><span class="mr-sub-base">' + (st ? 'WBS ' + st.pct + '% · ' + st.done + '/' + st.total + ' 任务' : esc(k.phase || '未建立 WBS')) + '</span>' +
-        (st && st.next ? '<span class="mr-next"><i>下一任务</i>' + esc(st.next.name) + ' · ' + fmt(st.next.start) + '</span>' : '') + '</div>';
-      if (st) {
-        h += '<div class="kc-prog" style="margin-top:7px"><div class="bar thin"><i class="' + (st.late ? 'delay' : '') + '" style="width:' + st.pct + '%"></i></div><b style="font-size:10px;color:var(--faint)">' + st.pct + '%</b></div>';
-      }
-      h += '</div>';
-      h += '<div class="mr-right"><div class="ov-statusline">' + stateChip(k) + '<span class="plan-chip">计划完成 ' + fmt(k.plan) + '</span></div>';
-      h += '<span class="mr-days ' + (risk ? 'hot' : '') + '">' + (d == null ? '' : (d < 0 ? '延期 ' + Math.abs(d) + ' 天' : '剩 ' + d + ' 天')) + '</span></div>';
-      h += '</div>';
+      h += keyProgressRow(k, i);
     });
     h += '</div></div></div>';
 
     h += '<div class="panel"><div class="panel-head"><div class="ph-l"><h3>风险与预警</h3><span class="ph-sub">按延期天数排序</span></div>';
     h += '<div class="risk-tools"><div class="risk-tabs"><button class="on" data-risk-dim="key">重点项目</button><button data-risk-dim="wbs">WBS</button></div><span class="risk-count" id="riskCount">' + keyRisks.length + ' 项</span></div></div>';
     h += '<div class="panel-body tight"><div class="risk-group" data-risk-dim="key" data-count="' + keyRisks.length + '">';
-    h += keyRisks.length ? keyRisks.map(riskRow).join('') : emptyGroup;
+    h += keyRisks.length ? keyRiskHtml : emptyGroup;
     h += '</div><div class="risk-group" data-risk-dim="wbs" data-count="' + wbsRisks.length + '" hidden>';
     h += wbsRisks.length ? wbsRisks.map(riskRow).join('') : emptyGroup;
     h += '</div></div></div>';
@@ -1315,11 +2339,24 @@
       '<div class="k-value"><b>' + value + '</b><i>' + unit + '</i></div><div class="k-foot">' + foot + '</div></div>';
   }
 
-  function avgColorCycle() {
+  function colorCycleStats() {
     var list = D.colors.filter(function (c) { return c.done === '已完成' && c.request && c.finish; })
-      .map(function (c) { return diffDays(c.request, c.finish); }).filter(function (n) { return n != null; });
-    if (!list.length) return '—';
-    return Math.round(list.reduce(function (a, b) { return a + b; }, 0) / list.length);
+      .map(function (c) { return diffDays(c.request, c.finish); }).filter(function (n) { return n != null && n >= 0; });
+    if (!list.length) return { avg: '—', min: null, max: null };
+    return {
+      avg: Math.round(list.reduce(function (a, b) { return a + b; }, 0) / list.length),
+      min: Math.min.apply(null, list),
+      max: Math.max.apply(null, list)
+    };
+  }
+  function avgProjectCycle(list) {
+    var vals = (list || []).filter(function (p) {
+      var start = p.started || p.founded;
+      return p.done === '已完成' && start && p.actual;
+    }).map(function (p) { return diffDays(p.started || p.founded, p.actual); })
+      .filter(function (n) { return n != null && n >= 0; });
+    if (!vals.length) return '—';
+    return Math.round(vals.reduce(function (a, b) { return a + b; }, 0) / vals.length);
   }
 
   function wbsProjectMeta(name) {
@@ -1413,13 +2450,27 @@
   /* ---------------- 页面：年度 MAP ---------------- */
   function mapKeyState(k) {
     if (k.status === '取消') return 'cancel';
+    if (k.status === '暂停') return 'paused';
     if (k.done === '已完成') return 'done';
+    if (delayRecordsOf(k).length > 0) return 'delay';
     var info = keyRiskInfo(k);
     if (info && info.kind === 'delay') return 'delay';
     if (info && info.kind === 'window') return 'risk';
     if (k.status === '未开展') return 'planned';
-    if (k.status === '暂停') return 'paused';
     return 'active';
+  }
+
+  function mapDelayInfo(k) {
+    if (!k || k.done === '已完成') return null;
+    var all = delayRecordsOf(k);
+    var recs = all.filter(function (r) { return r && r.plan; });
+    if (!recs.length) return null;
+    var latest = recs.reduce(function (a, b) { return String(a.plan) >= String(b.plan) ? a : b; });
+    return { plan: latest.plan, count: all.length };
+  }
+  function mapPrimaryMonth(k, byActual) {
+    if (byActual && k.done === '已完成' && k.actual) return monthKeyOf(k.actual);
+    return monthKeyOf(k.plan);
   }
 
   function viewMap() {
@@ -1435,32 +2486,76 @@
       return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
     });
 
+    var doneSel = msList(st.done);
+    var monthSel = msList(st.month);
+    var byActualForDone = doneSel.indexOf('done') >= 0;
+    var months = D.meta.months.slice();
+    if (!state.year && months.length) {
+      var lastKey = months[months.length - 1].key;
+      var maxKey = lastKey;
+      D.keyProjects.forEach(function (k) {
+        var mk = byActualForDone && k.done === '已完成' && k.actual ? monthKeyOf(k.actual) : monthKeyOf(k.plan);
+        if (mk && mk > maxKey) maxKey = mk;
+        var di = mapDelayInfo(k);
+        if (di) {
+          var dmk = monthKeyOf(di.plan);
+          if (dmk && dmk > maxKey) maxKey = dmk;
+        }
+      });
+      if (maxKey > lastKey) {
+        var ey = +lastKey.slice(0, 4), em = +lastKey.slice(5, 7);
+        var ty = +maxKey.slice(0, 4), tm = +maxKey.slice(5, 7);
+        while (ey < ty || (ey === ty && em < tm)) {
+          em++;
+          if (em > 12) { em = 1; ey++; }
+          var key = ey + '-' + pad(em);
+          months.push({ key: key, label: key.replace('-', '.'), year: ey, short: em + '月', cn: ey + '年' + em + '月' });
+        }
+      }
+    }
+    var firstMonthKey = months.length ? months[0].key : '2026-01';
     var list = D.keyProjects.filter(function (k) {
-      if (st.type && k.type !== st.type) return false;
-      if (st.pri && (k.priority || '') !== st.pri) return false;
-      if (st.status && displayStatus(k).key !== st.status) return false;
-      if (st.done === 'done' && k.done !== '已完成') return false;
-      if (st.done === 'open' && k.done === '已完成') return false;
+      if (!state.year && k.plan && k.plan.slice(0, 7) < firstMonthKey) return false;
+      if (!msHas(k.type, st.type)) return false;
+      if (!msHas(k.priority || '', st.pri)) return false;
+      if (!msHas(displayStatus(k).key, st.status)) return false;
+      if (!msDoneMatch(k.done, st.done)) return false;
       if (q && (k.name + ' ' + k.owner + ' ' + k.type + ' ' + (k.note || '')).toLowerCase().indexOf(q) < 0) return false;
       return true;
     });
 
-    var hasUndef = D.keyProjects.some(function (k) { return !k.plan; });
-    var months = D.meta.months;
+    if (monthSel.length) {
+      list = list.filter(function (k) {
+        var mk = mapPrimaryMonth(k, byActualForDone);
+        if (mk && monthSel.indexOf(mk) >= 0) return true;
+        var di = mapDelayInfo(k);
+        if (!di) return false;
+        var dmk = monthKeyOf(di.plan);
+        return !!(dmk && monthSel.indexOf(dmk) >= 0);
+      });
+    }
+    var hasUndef = !monthSel.length && list.some(function (k) {
+      var mk = mapPrimaryMonth(k, byActualForDone);
+      if (!mk) return true;
+      if (months.some(function (m) { return m.key === mk; })) return false;
+      return !state.year;
+    });
     var curIdx = months.findIndex(function (m) { return m.label.replace('.', '-') === currentMonthKey(); });
     var keyOpen = D.keyProjects.filter(function (k) { return k.done !== '已完成' && k.status !== '取消'; }).length;
     var keyRiskN = D.keyProjects.filter(keyRiskInfo).length;
 
-    var h = '<div class="page-head"><div><h2>26—27 年重点项目规划</h2>';
-    h += '<p>横轴为月份，纵轴为产品开发类型；每个重点项目按计划完成月份落位，点击色块查看详情。</p></div>';
-    h += '<div class="head-meta"><div><span>重点项目</span><b>' + D.keyProjects.length + '</b></div><div><span>未完成</span><b>' + keyOpen + '</b></div><div><span>延期与风险</span><b>' + keyRiskN + '</b></div></div></div>';
+    var mapPlanTitle = state.year ? state.year + '年重点项目规划' : '所有重点项目规划';
+    var h = '<div class="page-head"><div><h2>' + mapPlanTitle + '</h2>';
+    h += '</div>';
+    h += '<div class="head-meta"><div><span>重点项目</span><b>' + D.keyProjects.length + '</b></div><div><span>未完成</span><b>' + keyOpen + '</b></div><div><span>延期与风险</span><b>' + keyRiskN + '</b></div><div><span>平均开发周期</span><b>' + productCycleStats(D.keyProjects).avg + ' 天</b></div></div></div>';
 
     h += '<div class="map-toolbar">';
     h += '<div class="field no-caret"><input id="map-q" type="search" placeholder="搜索项目 / 负责人" value="' + esc(st.q) + '"></div>';
-    h += selectField('map-type', '全部类型', allTypes.map(function (t) { return [t, t]; }), st.type);
-    h += selectField('map-status', '全部状态', [['active', '正常'], ['risk', '延期风险'], ['delay', '延期'], ['planned', '未开展'], ['paused', '暂停'], ['cancel', '取消']], st.status);
-    h += selectField('map-pri', '全部优先级', [['P0', 'P0'], ['P1', 'P1'], ['P2', 'P2']], st.pri);
-    h += selectField('map-done', '全部完成情况', [['done', '已完成'], ['open', '未完成']], st.done);
+    h += multiField('map-type', '全部类型', allTypes.map(function (t) { return [t, t]; }), st.type);
+    h += multiField('map-status', '全部状态', [['active', '正常'], ['risk', '延期风险'], ['delay', '延期'], ['planned', '未开展'], ['paused', '暂停'], ['cancel', '取消']], st.status);
+    h += multiField('map-pri', '全部优先级', [['P0', 'P0'], ['P1', 'P1'], ['P2', 'P2']], st.pri);
+    h += multiField('map-done', '全部完成情况', [['done', '已完成'], ['open', '未完成']], st.done);
+    h += multiField('map-month', '全部月份', months.map(function (m) { return [m.key, m.label]; }), st.month);
     h += resetBtn('map');
     h += '<span class="count-pill">显示 <b>' + list.length + '</b> / ' + D.keyProjects.length + '</span>';
     h += '<div class="legend" style="margin-left:auto"><span><i class="lg-kdone"></i>已完成</span><span><i class="lg-kactive"></i>进行中</span><span><i class="lg-krisk"></i>延期风险</span><span><i class="lg-kdelay"></i>延期</span><span><i class="lg-kplanned"></i>未开展</span><span><i class="lg-kpaused"></i>暂停 / 取消</span></div>';
@@ -1474,10 +2569,20 @@
     if (!rows.length) {
       h += '<div class="panel"><div class="empty"><b>没有匹配的重点项目</b>调整筛选条件试试</div></div>';
     } else {
-      h += '<div class="map-shell"><div class="map-grid kg-grid' + (hasUndef ? ' with-undef' : '') + '">';
+      var yearGroups = [];
+      months.forEach(function (m, mi) {
+        var yy = m.key ? m.key.slice(0, 4) : String(m.year);
+        var last = yearGroups[yearGroups.length - 1];
+        if (last && last.year === yy) last.span++;
+        else yearGroups.push({ year: yy, start: mi + 2, span: 1 });
+      });
+      var gridCols = '148px repeat(' + months.length + ',minmax(102px,1fr))' + (hasUndef ? ' 92px' : '');
+      var gridMin = 148 + months.length * 102 + (hasUndef ? 92 : 0);
+      h += '<div class="map-shell"><div class="map-grid kg-grid' + (hasUndef ? ' with-undef' : '') + '" style="grid-template-columns:' + gridCols + ';min-width:' + gridMin + 'px">';
       h += '<div class="map-corner">开发类型 / 月份</div>';
-      h += '<div class="map-year" style="grid-column:2 / span 12">2026</div>';
-      h += '<div class="map-year y27" style="grid-column:14 / span 4">2027</div>';
+      yearGroups.forEach(function (g, gi) {
+        h += '<div class="map-year' + (gi ? ' y27' : '') + '" style="grid-column:' + g.start + ' / span ' + g.span + '">' + esc(g.year) + '</div>';
+      });
       if (hasUndef) h += '<div class="map-undef" style="grid-column:' + (months.length + 2) + ';grid-row:1 / 3">窗口外 / 待定</div>';
       months.forEach(function (m, i) {
         h += '<div class="map-mh ' + ((i + 1) % 3 === 0 ? 'q-end ' : '') + (i === curIdx ? 'now' : '') + '" style="grid-column:' + (i + 2) + ';grid-row:2">' + m.short + (i === curIdx ? '<em>本月</em>' : '') + '</div>';
@@ -1496,42 +2601,58 @@
           if (pa !== pb) return pa.localeCompare(pb);
           return a.name.localeCompare(b.name, 'zh');
         }).forEach(function (k) {
-          var mk = monthKeyOf(k.plan);
-          var ci = mk ? months.findIndex(function (m) { return m.label.replace('.', '-') === mk; }) : -1;
-          if (ci < 0 && k.done === '已完成' && k.actual) {
-            var ak = monthKeyOf(k.actual);
-            ci = ak ? months.findIndex(function (m) { return m.label.replace('.', '-') === ak; }) : -1;
+          var mk = mapPrimaryMonth(k, byActualForDone);
+          var ci = mk ? months.findIndex(function (m) { return m.key === mk; }) : -1;
+          if (ci >= 0 && (!monthSel.length || monthSel.indexOf(months[ci].key) >= 0)) cells[ci].push(k);
+          else if (!monthSel.length && ci < 0 && (!state.year || !k.plan)) undef.push(k);
+          var di = mapDelayInfo(k);
+          if (di) {
+            var dmk = monthKeyOf(di.plan);
+            var dci = dmk ? months.findIndex(function (m) { return m.key === dmk; }) : -1;
+            if (dci >= 0 && (!monthSel.length || monthSel.indexOf(months[dci].key) >= 0)) cells[dci].push({ clone: true, k: k, count: di.count, plan: di.plan });
           }
-          if (ci < 0) undef.push(k); else cells[ci].push(k);
         });
         cells.forEach(function (items, ci) {
           h += '<div class="map-cell ' + ((ci + 1) % 3 === 0 ? 'q-end ' : '') + (ci === curIdx ? 'now' : '') + '" data-maptype="' + esc(g.type) + '" data-month="' + esc(months[ci].label) + '" style="grid-row:' + r + ';grid-column:' + (ci + 2) + '">';
-          items.forEach(function (k) {
-            h += mapChip(k);
+          items.forEach(function (it) {
+            h += (it && it.clone) ? mapDelayChip(it.k, it.count, it.plan) : mapChip(it);
           });
           h += '</div>';
         });
         if (hasUndef) {
           h += '<div class="map-cell" style="grid-row:' + r + ';grid-column:' + (months.length + 2) + '">';
-          undef.forEach(function (k) { h += mapChip(k); });
+          undef.forEach(function (it) { h += (it && it.clone) ? mapDelayChip(it.k, it.count, it.plan) : mapChip(it); });
           h += '</div>';
         }
       });
       h += '</div></div>';
     }
 
-    h += '<div class="map-foot"><span>提示：项目按“计划完成时间”所在月份落位；颜色表示项目状态，悬停可查看负责人、优先级与具体日期。计划时间早于 2026.01、晚于 2027.04 或未填写的项目归入“窗口外 / 待定”；已完成项目若计划时间在窗口外，则按实际完成月份落位。</span><span>共 ' + D.keyProjects.length + ' 个重点项目 · 横向滚动查看 2026.01 — 2027.04</span></div>';
+    var firstLabel = months.length ? months[0].label : '2026.01';
+    var lastLabel = months.length ? months[months.length - 1].label : '2027.04';
+    h += '<div class="map-foot"><span>提示：默认按计划完成时间落位；完成情况筛选包含“已完成”时，已完成项目按实际完成月份落位，未完成项目仍按计划完成月份落位；延期项目在最新延期计划完成月份生成深红色灰白底纹分身，右上角为延期次数角标，项目完成后分身消失。默认视图下计划时间早于 ' + firstLabel + ' 的重点项目不展示；未填写计划完成时间的项目归入“窗口外 / 待定”。按年份筛选时，延期到该年份的项目以延期分身显示。</span><span>共 ' + D.keyProjects.length + ' 个重点项目 · 横向滚动查看 ' + firstLabel + ' — ' + lastLabel + '</span></div>';
     return h;
   }
 
   function mapChip(k) {
     var st = mapKeyState(k);
     var dateTxt = k.plan ? fmt(k.plan) : '计划待定';
+    var recs = delayRecordsOf(k);
+    var delayTxt = recs.length ? '\n' + recs.length + '次延期：' + recs.map(function (r) { return fmt(r.plan); }).join(' / ') : '';
     var title = k.name + ' · ' + (k.type || '') + '\n负责人 ' + (k.owner || '—') +
-      ' · 优先级 ' + (k.priority || '—') + '\n计划完成 ' + dateTxt +
+      ' · 优先级 ' + (k.priority || '—') + '\n计划完成 ' + dateTxt + delayTxt +
       (k.done === '已完成' ? '\n已完成' + (k.actual ? '（实际 ' + fmt(k.actual) + '）' : '') : '');
     return '<button class="map-chip kg-chip ' + st + '" data-act="open-key" data-id="' + esc(k.id) + '" data-maptype="' + esc(k.type) + '" title="' + esc(title) + '">' +
-      esc((k.done === '已完成' ? '✓ ' : '') + k.name) + '</button>';
+      delayName((k.done === '已完成' ? '✓ ' : '') + k.name, k) +
+      '<span class="map-chip-del" data-act="del-key" data-id="' + esc(k.id) + '" title="取消重点项目">×</span></button>';
+  }
+
+  function mapDelayChip(k, count, plan) {
+    var recs = delayRecordsOf(k);
+    var tip = k.name + ' · 延期分身\n延期 ' + count + ' 次\n延期后计划完成 ' + fmt(plan) +
+      (recs.length ? '\n' + recs.map(function (r) { return r.seq + '次延期：' + fmt(r.plan); }).join(' / ') : '');
+    return '<button class="map-chip kg-chip delay-clone" data-act="open-key" data-id="' + esc(k.id) + '" data-delay-clone="1" title="' + esc(tip) + '">' +
+      esc(k.name) + '<span class="map-clone-badge">' + (count > 99 ? '99+' : count) + '</span></button>';
   }
 
   function moveMapChip(id, type, label) {
@@ -1728,13 +2849,13 @@
       var type = get('type') || '新产品开发';
       if (PROJECT_TYPES.indexOf(type) < 0) type = '新产品开发';
       var plan = normImportDate(get('plan'));
-      var monthsRaw = get('months').match(/[346]/);
+      var monthsRaw = get('months').match(/[46]/);
       var months = monthsRaw ? monthsRaw[0] : '';
       var anchorRaw = get('anchor').match(/([1-5])\.(\d)/);
       var anchor = anchorRaw ? anchorRaw[1] + '.' + anchorRaw[2] : '';
       var anchorDate = normImportDate(get('anchorDate'));
       if (plan && !anchorDate) anchorDate = plan;
-      if (plan && !anchor) anchor = (isShortType(type) && months === '3') ? '4.2' : '5.4';
+      if (plan && !anchor) anchor = '5.4';
       var truthy = function (v) { return /^(是|y|yes|true|1|√|✓)$/i.test(String(v || '').trim()); };
       return {
         name: get('name'), type: type, status: get('status') || '未开展', owner: get('owner'),
@@ -1751,7 +2872,7 @@
     }
     var typeOpts = PROJECT_TYPES;
     var statusOpts = ['正常', '未开展', '暂停', '取消'];
-    var monthOpts = ['', '3', '4', '6'];
+    var monthOpts = ['', '4', '6'];
     var anchorOpts = ['', '1.4', '2.6', '3.2', '4.2', '5.4'];
     var priOpts = ['', 'P0', 'P1', 'P2'];
     var boolOpts = ['否', '是'];
@@ -1804,14 +2925,14 @@
       if (!data.name || D.pool.some(function (p) { return p.name === data.name; }) || addedNames[data.name]) { skipped++; return; }
       if (PROJECT_TYPES.indexOf(data.type) < 0) data.type = '新产品开发';
       if (['正常', '未开展', '暂停', '取消'].indexOf(data.status) < 0) data.status = '未开展';
-      if (isShortType(data.type) && (data.months === '6' || !data.months)) data.months = '3';
-      if (!isShortType(data.type) && data.months === '3') data.months = '4';
+      if (data.months !== '4' && data.months !== '6') data.months = isShortType(data.type) ? '4' : '6';
       if (!data.plan && data.anchorDate && data.months) data.plan = planFromAnchor(+data.months, data.anchor, data.anchorDate) || '';
       if (data.plan && !data.anchorDate) data.anchorDate = data.plan;
-      if (data.plan && !data.anchor) data.anchor = (isShortType(data.type) && data.months === '3') ? '4.2' : '5.4';
+      if (data.plan && !data.anchor) data.anchor = '5.4';
       var canGen = !!(data.plan && data.months && data.anchor && data.anchorDate);
       var gen = (data.genWbs || data.isKey) && canGen;
       var p = { id: uid('p'), type: data.type, status: data.status, done: '未完成', name: data.name, must: '□', owner: data.owner, founded: TODAY, started: TODAY, plan: data.plan || null, actual: null, priority: data.priority, phase: '', note: data.note, isKey: !!data.isKey };
+      revivePurgedName(data.name);
       D.pool.push(p);
       APP.poolAdded.push(cloneObj(p));
       if (data.isKey) ensureKey(p);
@@ -1838,17 +2959,42 @@
         var hay = (p.name + ' ' + p.owner + ' ' + p.type + ' ' + p.note + ' ' + p.phase).toLowerCase();
         if (hay.indexOf(st.q.toLowerCase()) < 0) return false;
       }
-      if (st.type && p.type !== st.type) return false;
-      if (st.status && x.st !== st.status) return false;
-      if (st.done === 'done' && p.done !== '已完成') return false;
-      if (st.done === 'open' && p.done === '已完成') return false;
-      if (st.priority && p.priority !== st.priority) return false;
+      if (!msHas(p.type, st.type)) return false;
+      if (!msHas(x.st, st.status)) return false;
+      if (!msDoneMatch(p.done, st.done)) return false;
+      if (!msHas(p.priority, st.priority)) return false;
       var keyProj = p.isKey || D.keyProjects.some(function (k) { return k.name === p.name; });
-      if (st.key === 'key' && !keyProj) return false;
-      if (st.key === 'normal' && keyProj) return false;
+      if (!msHas(keyProj ? 'key' : 'normal', st.key)) return false;
       return true;
     });
-    if (st.sort === 'risk') {
+    if (st.col) {
+      var poolSortVal = function (x, key) {
+        var p = x.p;
+        if (key === 'name') return p.name;
+        if (key === 'type') return p.type || '';
+        if (key === 'owner') return p.owner || '';
+        if (key === 'priority') return p.priority || '';
+        if (key === 'phase') return p.phase || '';
+        if (key === 'started') return p.started || null;
+        if (key === 'plan') return p.plan || null;
+        if (isAccessoryProject(p)) {
+          if (key === 'founded' || key === 'small' || key === 'pilot' || key === 'smallcycle' || key === 'pilotcycle') return null;
+        }
+        if (key === 'founded') return projectKickDate(p);
+        if (key === 'small') return projectSmallDate(p);
+        if (key === 'pilot') return projectPilotDate(p);
+        if (key === 'actual') return p.actual || null;
+        if (key === 'left') return leftDays(p);
+        if (key === 'smallcycle') return projectSmallCycle(p);
+        if (key === 'pilotcycle') return projectPilotCycle(p);
+        if (key === 'devcycle') return productDevCycle(p);
+        if (key === 'status') return displayStatus(p).text;
+        if (key === 'done') return p.done || '';
+        if (key === 'note') return p.note || '';
+        return '';
+      };
+      list.sort(function (a, b) { return sortCompare(poolSortVal(a, st.col), poolSortVal(b, st.col), st.dir || 1); });
+    } else if (st.sort === 'risk') {
       var rank = function (s) {
         if (s === 'delay') return 0;
         if (s === 'active') return 1;
@@ -1869,15 +3015,15 @@
     var stat = { done: 0, delay: 0, active: 0, paused: 0, planned: 0, cancel: 0 };
     D.pool.forEach(function (p) { stat[poolState(p)] = (stat[poolState(p)] || 0) + 1; });
 
-    var h = '<div class="page-head"><div><h2>26—27 年全部项目规划</h2><p>覆盖新产品开发、性能优化、原料替代、行业应用、配件与呆滞料处理。</p></div><div class="head-meta"><div><span>项目总数</span><b>' + D.pool.length + '</b></div><div><span>已完成</span><b>' + stat.done + '</b></div><div><span>延期</span><b>' + stat.delay + '</b></div></div></div>';
+    var h = '<div class="page-head"><div><h2>全部项目规划</h2><p>覆盖新产品开发、性能优化、原料替代、行业应用、配件与呆滞料处理。</p></div><div class="head-meta"><div><span>项目总数</span><b>' + D.pool.length + '</b></div><div><span>已完成</span><b>' + stat.done + '</b></div><div><span>延期</span><b>' + stat.delay + '</b></div><div><span>平均开发周期</span><b>' + productCycleStats(D.pool).avg + ' 天</b></div></div></div>';
 
     h += '<div class="toolbar">';
     h += '<div class="field no-caret"><input id="pool-q" type="search" placeholder="搜索产品 / 负责人 / 备注" value="' + esc(st.q) + '"></div>';
-    h += selectField('pool-type', '全部类型', types.map(function (t) { return [t, t]; }), st.type);
-    h += selectField('pool-status', '全部状态', [['active', '正常'], ['risk', '延期风险'], ['delay', '延期'], ['planned', '未开展'], ['paused', '暂停'], ['cancel', '取消']], st.status);
-    h += selectField('pool-done', '全部完成情况', [['done', '已完成'], ['open', '未完成']], st.done);
-    h += selectField('pool-pri', '全部优先级', [['P0', 'P0'], ['P1', 'P1'], ['P2', 'P2']], st.priority);
-    h += selectField('pool-key', '全部项目', [['key', '重点项目'], ['normal', '非重点项目']], st.key);
+    h += multiField('pool-type', '全部类型', types.map(function (t) { return [t, t]; }), st.type);
+    h += multiField('pool-status', '全部状态', [['active', '正常'], ['risk', '延期风险'], ['delay', '延期'], ['planned', '未开展'], ['paused', '暂停'], ['cancel', '取消']], st.status);
+    h += multiField('pool-done', '全部完成情况', [['done', '已完成'], ['open', '未完成']], st.done);
+    h += multiField('pool-pri', '全部优先级', [['P0', 'P0'], ['P1', 'P1'], ['P2', 'P2']], st.priority);
+    h += multiField('pool-key', '全部项目', [['key', '重点项目'], ['normal', '非重点项目']], st.key);
     h += resetBtn('pool');
     h += '<button class="btn primary" data-act="add-pool">＋ 新增项目</button>';
     h += '<button class="btn" data-act="open-recycle">回收站' + (APP.recycle.length ? ' (' + APP.recycle.length + ')' : '') + '</button>';
@@ -1886,28 +3032,42 @@
     h += '</div>';
 
     h += '<div class="panel"><div class="panel-body flush"><div class="table-scroll"><table class="tbl"><thead><tr>';
-    h += '<th>产品 / 项目</th><th>类型</th><th>负责人</th><th>优先级</th><th>阶段</th><th>项目启动</th><th>计划完成</th><th>剩余 / 周期</th><th>状态</th><th>完成情况</th><th>备注</th><th>操作</th>';
+    h += sortTh('pool', 'name', '产品 / 项目') + sortTh('pool', 'type', '类型') + sortTh('pool', 'owner', '负责人') + sortTh('pool', 'priority', '优先级') + sortTh('pool', 'started', '项目启动') + sortTh('pool', 'plan', '计划完成') + sortTh('pool', 'founded', '立项时间') + sortTh('pool', 'small', '小试完成时间') + sortTh('pool', 'pilot', '中试评审时间') + sortTh('pool', 'actual', '实际完成时间') + sortTh('pool', 'left', '剩余 / 周期') + sortTh('pool', 'smallcycle', '小试周期') + sortTh('pool', 'pilotcycle', '中试周期') + sortTh('pool', 'devcycle', '产品开发周期') + sortTh('pool', 'status', '状态') + sortTh('pool', 'done', '完成情况') + sortTh('pool', 'note', '备注') + '<th>操作</th>';
     h += '</tr></thead><tbody>';
     list.forEach(function (x) {
       var p = x.p;
       h += '<tr data-act="open-pool" data-id="' + p.id + '" class="' + (x.s === 'cancel' ? 'dim' : '') + '">';
       var isKeyProj = p.isKey || D.keyProjects.some(function (k) { return k.name === p.name; });
-      h += '<td class="name">' + (isKeyProj ? '<span class="key-star">⭐</span>' : '') + esc(p.name) + (p.must === '✅' ? '<small>必做项</small>' : '') + '</td>';
+      h += '<td class="name">' + (isKeyProj ? '<span class="key-star">⭐</span>' : '') + delayName(p.name, p) + (p.must === '✅' ? '<small>必做项</small>' : '') + '</td>';
       h += '<td class="nowrap">' + typeTag(p.type) + '</td>';
       h += '<td class="nowrap">' + personTag(p.owner) + '</td>';
       h += '<td>' + (p.priority ? tag(p.priority, p.priority === 'P0' ? 'rust' : p.priority === 'P1' ? 'amber' : 'gray') : '<span class="faint">—</span>') + '</td>';
-      h += '<td class="nowrap muted">' + esc(p.phase || '—') + '</td>';
-      var pStart = projectWbsInfo(p.name).firstStart || p.started;
+      var pinfo = projectWbsInfo(p.name);
+      var pStart = p.started;
+      var accessory = isAccessoryProject(p);
+      var pFound = accessory ? null : projectKickDate(p);
+      var pSmall = accessory ? null : projectSmallDate(p);
+      var pPilot = accessory ? null : projectPilotDate(p);
+      var smallCycle = accessory ? null : projectSmallCycle(p);
+      var pilotCycle = accessory ? null : projectPilotCycle(p);
+      var devCycle = productDevCycle(p);
       h += '<td class="num">' + fmt(pStart) + '</td>';
-      h += '<td class="num">' + planRange(p) + '</td>';
+      h += '<td class="num plan-cell">' + planRange(p) + '</td>';
+      h += '<td class="num">' + (accessory ? '' : fmt(pFound)) + '</td>';
+      h += '<td class="num">' + (accessory ? '' : fmt(pSmall)) + '</td>';
+      h += '<td class="num">' + (accessory ? '' : fmt(pPilot)) + '</td>';
+      h += '<td class="num">' + fmt(p.actual) + '</td>';
       h += '<td>' + leftHTML(p) + '</td>';
+      h += '<td class="num">' + (accessory ? '' : (smallCycle != null ? smallCycle + ' 天' : '—')) + '</td>';
+      h += '<td class="num">' + (accessory ? '' : (pilotCycle != null ? pilotCycle + ' 天' : '—')) + '</td>';
+      h += '<td class="num">' + (devCycle != null ? devCycle + ' 天' : '—') + '</td>';
       h += '<td>' + displayStatusChip(p) + '</td>';
       h += '<td class="nowrap">' + doneTag(p.done) + '</td>';
       h += '<td class="ellip" title="' + esc(p.note) + '">' + esc(p.note || '—') + '</td>';
       h += '<td><div class="row-actions"><button data-act="edit-pool" data-id="' + p.id + '">编辑</button><button data-act="del-pool" data-id="' + p.id + '">删除</button></div></td>';
       h += '</tr>';
     });
-    if (!list.length) h += '<tr><td colspan="12"><div class="empty"><b>没有匹配的项目</b>调整筛选条件试试</div></td></tr>';
+    if (!list.length) h += '<tr><td colspan="18"><div class="empty"><b>没有匹配的项目</b>调整筛选条件试试</div></td></tr>';
     h += '</tbody></table></div></div></div>';
     return h;
   }
@@ -1921,21 +3081,73 @@
     return h;
   }
 
+  function msList(value) {
+    if (Array.isArray(value)) return value.filter(function (v) { return v != null && v !== ''; });
+    if (value == null || value === '') return [];
+    return String(value).split(',').filter(Boolean);
+  }
+  function msHas(value, selected) {
+    var vals = msList(selected);
+    return !vals.length || vals.indexOf(value) >= 0;
+  }
+  function msDoneMatch(done, selected) {
+    var vals = msList(selected);
+    if (!vals.length) return true;
+    return vals.indexOf(done === '已完成' ? 'done' : 'open') >= 0;
+  }
+  function multiField(id, allLabel, options, value) {
+    var vals = msList(value);
+    var allOn = !vals.length;
+    var chosen = options.filter(function (o) { return vals.indexOf(o[0]) >= 0; });
+    var labels = chosen.map(function (o) { return o[1]; });
+    var text = allOn ? allLabel : (labels.length <= 2 ? labels.join(' / ') : labels.slice(0, 2).join(' / ') + ' +' + (labels.length - 2));
+    var h = '<div class="field msel no-caret"><details class="msel-details" data-msid="' + id + '">';
+    h += '<summary class="msel-summary' + (allOn ? '' : ' active') + '" title="' + esc(allOn ? allLabel : labels.join('、')) + '"><span class="msel-text">' + esc(text) + '</span><span class="msel-arrow">▾</span></summary>';
+    h += '<div class="msel-menu">';
+    h += '<label class="msel-opt msel-all"><input type="checkbox" data-msall="' + id + '"' + (allOn ? ' checked' : '') + '><span>' + esc(allLabel) + '</span></label>';
+    options.forEach(function (o) {
+      var on = vals.indexOf(o[0]) >= 0;
+      h += '<label class="msel-opt"><input type="checkbox" data-msval="' + esc(o[0]) + '"' + (on ? ' checked' : '') + '><span>' + esc(o[1]) + '</span></label>';
+    });
+    h += '</div></details></div>';
+    return h;
+  }
+  var MS_FILTERS = {
+    'map-type': ['map', 'type'], 'map-status': ['map', 'status'], 'map-pri': ['map', 'pri'], 'map-done': ['map', 'done'], 'map-month': ['map', 'month'],
+    'pool-type': ['pool', 'type'], 'pool-status': ['pool', 'status'], 'pool-done': ['pool', 'done'], 'pool-pri': ['pool', 'priority'], 'pool-key': ['pool', 'key'],
+    'key-type': ['key', 'type'], 'key-status': ['key', 'only'], 'key-pri': ['key', 'pri'], 'key-done': ['key', 'done'], 'key-month': ['key', 'month'],
+    'out-type': ['out', 'type'],
+    'color-spu': ['color', 'spu'], 'color-status': ['color', 'status'], 'color-dept': ['color', 'dept'],
+    'ov-cycle-type': ['overview', 'cycleTypes']
+  };
+
+  function sortTh(scope, key, label) {
+    var st = state[scope] || {};
+    var active = st.col === key;
+    var ind = active ? (st.dir < 0 ? '↓' : '↑') : '↕';
+    return '<th class="sortable' + (active ? ' sorted' : '') + '" data-sortscope="' + scope + '" data-sortkey="' + key + '">' + label + '<span class="sort-ind">' + ind + '</span></th>';
+  }
+
+  function sortCompare(a, b, dir) {
+    if (a == null && b == null) return 0;
+    if (a == null) return 1;
+    if (b == null) return -1;
+    if (typeof a === 'number' && typeof b === 'number') return (a - b) * dir;
+    return String(a).localeCompare(String(b), 'zh') * dir;
+  }
+
   /* ---------------- 页面：重点项目 ---------------- */
   function viewKey() {
     var st = state.key;
     var types = uniq(D.keyProjects.map(function (k) { return k.type; }));
-    var keyMonths = uniq(D.keyProjects.map(function (k) { return monthKeyOf(k.plan); }).filter(Boolean).concat([currentMonthKey()])).sort();
+    var keyMonths = uniq(D.keyProjects.map(function (k) { return monthKeyOf(lastDelayPlanOf(k) || k.plan); }).filter(Boolean).concat([currentMonthKey()])).sort();
     var list = D.keyProjects.filter(function (k) {
-      if (st.type && k.type !== st.type) return false;
-      if (st.pri && k.priority !== st.pri) return false;
+      if (!msHas(k.type, st.type)) return false;
+      if (!msHas(k.priority || '', st.pri)) return false;
       if (st.q && (k.name + ' ' + k.owner + ' ' + k.type + ' ' + (k.note || '')).toLowerCase().indexOf(st.q.toLowerCase()) < 0) return false;
-      if (st.done === 'done' && k.done !== '已完成') return false;
-      if (st.done === 'open' && k.done === '已完成') return false;
-      if (st.month) {
-        if (monthKeyOf(k.plan) !== st.month) return false;
-      }
-      if (st.only && displayStatus(k).key !== st.only) return false;
+      if (!msDoneMatch(k.done, st.done)) return false;
+      if (!msHas(monthKeyOf(lastDelayPlanOf(k) || k.plan) || '', st.month)) return false;
+      if (!msHas(displayStatus(k).key, st.only)) return false;
       return true;
     });
     if (st.sort === 'plan') {
@@ -1964,15 +3176,15 @@
     var riskN = D.keyProjects.filter(function (k) { return displayStatus(k).key === 'risk'; }).length;
     var delayN = D.keyProjects.filter(function (k) { return displayStatus(k).key === 'delay'; }).length;
 
-    var h = '<div class="page-head"><div><h2>确认开展的重点监控项目</h2><p>与 WBS 拆解联动，显示任务完成率、下一任务与关键节点。</p></div><div class="head-meta"><div><span>重点项目</span><b>' + D.keyProjects.length + '</b></div><div><span>未完成</span><b>' + keyOpenN + '</b></div><div><span>延期风险</span><b>' + riskN + '</b></div><div><span>延期</span><b>' + delayN + '</b></div></div></div>';
+    var h = '<div class="page-head"><div><h2>确认开展的重点监控项目</h2></div><div class="head-meta"><div><span>重点项目</span><b>' + D.keyProjects.length + '</b></div><div><span>未完成</span><b>' + keyOpenN + '</b></div><div><span>延期风险</span><b>' + riskN + '</b></div><div><span>延期</span><b>' + delayN + '</b></div><div><span>平均开发周期</span><b>' + productCycleStats(D.keyProjects).avg + ' 天</b></div></div></div>';
 
     h += '<div class="toolbar">';
     h += '<div class="field no-caret"><input id="key-q" type="search" placeholder="搜索项目 / 负责人" value="' + esc(st.q) + '"></div>';
-    h += selectField('key-type', '全部类型', types.map(function (t) { return [t, t]; }), st.type);
-    h += selectField('key-status', '全部状态', [['active', '正常'], ['risk', '延期风险'], ['delay', '延期'], ['planned', '未开展'], ['paused', '暂停'], ['cancel', '取消']], st.only);
-    h += selectField('key-pri', '全部优先级', [['P0', 'P0'], ['P1', 'P1'], ['P2', 'P2']], st.pri);
-    h += selectField('key-done', '全部完成情况', [['done', '已完成'], ['open', '未完成']], st.done);
-    h += selectField('key-month', '全部月份', keyMonths.map(function (m) { return [m, m.replace('-', '.')]; }), st.month);
+    h += multiField('key-type', '全部类型', types.map(function (t) { return [t, t]; }), st.type);
+    h += multiField('key-status', '全部状态', [['active', '正常'], ['risk', '延期风险'], ['delay', '延期'], ['planned', '未开展'], ['paused', '暂停'], ['cancel', '取消']], st.only);
+    h += multiField('key-pri', '全部优先级', [['P0', 'P0'], ['P1', 'P1'], ['P2', 'P2']], st.pri);
+    h += multiField('key-done', '全部完成情况', [['done', '已完成'], ['open', '未完成']], st.done);
+    h += multiField('key-month', '全部月份', keyMonths.map(function (m) { return [m, m.replace('-', '.')]; }), st.month);
     h += resetBtn('key');
     h += '<div class="spacer"></div><span class="count-pill">筛选 <b>' + list.length + '</b> / ' + D.keyProjects.length + '</span>';
     h += '<div class="seg" style="margin-left:6px"><button class="' + (st.sort === 'risk' ? 'on' : '') + '" data-keysort="risk">风险优先</button><button class="' + (st.sort === 'plan' ? 'on' : '') + '" data-keysort="plan">计划时间</button><button class="' + (st.sort === 'name' ? 'on' : '') + '" data-keysort="name">名称</button></div>';
@@ -1992,18 +3204,33 @@
       h += '<div class="kc-name-row">';
       h += '<div class="kc-month"><b>' + mBig + '</b><span>' + mSmall + '</span></div>';
       h += '<div class="kc-title-wrap">';
-      h += '<h4 class="kc-name">' + esc(k.name) + (k.priority ? tag(k.priority, k.priority === 'P0' ? 'rust' : k.priority === 'P1' ? 'amber' : 'gray') : '') + typeTag(k.type) + personTag(k.owner) + '</h4>';
+      h += '<h4 class="kc-name">' + delayName(k.name, k) + (k.priority ? tag(k.priority, k.priority === 'P0' ? 'rust' : k.priority === 'P1' ? 'amber' : 'gray') : '') + typeTag(k.type) + personTag(k.owner) + '</h4>';
       var kSub = ws ? 'WBS ' + ws.pct + '% · ' + ws.done + '/' + ws.total + ' 任务' : '未建立 WBS';
       h += '<div class="kc-sub"><span class="kc-sub-base">' + kSub + '</span></div>';
       h += '</div></div>';
       h += '<div class="kc-prog"><div class="bar thin"><i class="' + (ws && ws.late ? 'delay' : ws && ws.tasks.filter(taskRisk).length ? 'risk' : '') + '" style="width:' + (ws ? ws.pct : 0) + '%"></i></div><b>' + (ws ? ws.pct + '%' : '—') + '</b></div>';
-      if (ws && ws.next) h += '<div class="kc-note"><span class="mr-next">下一任务：' + esc(ws.next.name) + ' · 计划完成 ' + fmt(ws.next.end || ws.next.start) + '</span></div>';
+      if (ws && ws.next) {
+        var nextDelay = delayRecordsOf(k).slice(-1)[0];
+        h += '<div class="kc-note"><span class="mr-next">下一任务：' + esc(ws.next.name) + ' · 计划完成 ' + fmt(ws.next.end || ws.next.start) + (nextDelay && nextDelay.plan ? ' <span class="delay-next">· ' + esc(nextDelay.seq) + '次延期：' + fmt(nextDelay.plan) + '</span>' : '') + '</span></div>';
+      }
       h += '</div>';
       h += '<div class="kc-right">';
       h += '<div class="ov-statusline">' + displayStatusChip(k) + doneTag(k.done) + '</div>';
-      h += '<span class="plan-chip">计划完成 ' + fmt(k.plan) + '</span>';
-      h += '<span class="plan-chip">实际完成 ' + fmt(k.actual) + '</span>';
-      h += '<span class="mr-days ' + (keyRiskInfo(k) ? 'hot' : '') + '">' + (k.done === '已完成' ? leftHTML(k) : d == null ? '未设定计划' : d < 0 ? '延期 ' + Math.abs(d) + ' 天' : '剩 ' + d + ' 天') + '</span>';
+      h += '<span class="plan-chip">计划完成 ' + fmt(k.plan) + '</span>' + delayPlanLines(k);
+      if (k.done === '已完成') h += '<span class="plan-chip">实际完成 ' + fmt(k.actual) + '</span>';
+      if (k.done !== '已完成') {
+        h += '<span class="mr-days ' + (keyRiskInfo(k) ? 'hot' : '') + '">' + (d == null ? '未设定计划' : d < 0 ? '延期 ' + Math.abs(d) + ' 天' : '剩 ' + d + ' 天') + '</span>';
+      }
+      if (!isAccessoryProject(k)) {
+        var devCycle = productDevCycle(k);
+        var smallCycle = projectSmallCycle(k);
+        var pilotCycle = projectPilotCycle(k);
+        h += '<div class="kc-cycle-stats">';
+        h += '<div>小试周期：<b>' + (smallCycle != null ? smallCycle + '天' : '—') + '</b></div>';
+        h += '<div>中试周期：<b>' + (pilotCycle != null ? pilotCycle + '天' : '—') + '</b></div>';
+        if (devCycle != null) h += '<div>产品开发周期：<b>' + devCycle + '天</b></div>';
+        h += '</div>';
+      }
       h += '<span class="row-actions"><button data-act="edit-key" data-id="' + k.id + '">编辑</button><button data-act="del-key" data-id="' + k.id + '">删除</button></span>';
       h += '</div></div>';
     });
@@ -2227,7 +3454,7 @@ function outOrderedBalls(arr, prog) {
     var st = state.out;
     var types = uniq(D.outsourcing.map(function (o) { return o.ptype; }));
     var list = D.outsourcing.filter(function (o) {
-      if (st.type && o.ptype !== st.type) return false;
+      if (!msHas(o.ptype, st.type)) return false;
       if (st.q && (o.name + ' ' + o.supplier + ' ' + o.sample1 + ' ' + o.result1 + ' ' + o.result2).toLowerCase().indexOf(st.q.toLowerCase()) < 0) return false;
       return true;
     });
@@ -2239,16 +3466,16 @@ function outOrderedBalls(arr, prog) {
     var inTest = (buckets['一轮测试'] || []).length + (buckets['二轮测试'] || []).length;
     var adopted = (buckets['完成引进'] || []).length;
 
-    var h = '<div class="page-head"><div><h2>外协产品引进进度</h2><p>寻源池 → 一轮 → 二轮 → 引进 → 引进结束；拖动小球即可调整阶段，点击小球查看详情。</p></div><div class="head-meta"><div><span>跟单记录</span><b>' + D.outsourcing.length + '</b></div><div><span>已引进</span><b>' + adopted + '</b></div><div><span>在测</span><b>' + inTest + '</b></div></div></div>';
+    var h = '<div class="page-head"><div><h2>外协产品引进进度</h2></div><div class="head-meta"><div><span>跟单记录</span><b>' + D.outsourcing.length + '</b></div><div><span>已引进</span><b>' + adopted + '</b></div><div><span>在测</span><b>' + inTest + '</b></div></div></div>';
 
     h += '<div class="toolbar"><div class="field no-caret"><input id="out-q" type="search" placeholder="搜索产品 / 供应商 / 测试结果" value="' + esc(st.q) + '"></div>';
-    h += selectField('out-type', '全部品类', types.map(function (t) { return [t, t]; }), st.type);
+    h += multiField('out-type', '全部品类', types.map(function (t) { return [t, t]; }), st.type);
     h += '<button type="button" class="btn primary out-add-btn" data-act="out-add"><b>+</b> 新增</button>';
     h += '<div class="spacer"></div><span class="count-pill">显示 <b>' + list.length + '</b> / ' + D.outsourcing.length + '</span></div>';
 
     h += '<div class="out-board">';
-    h += '<div class="out-pool-block"><div class="out-block-head"><div><b>寻源池</b><span>所有新寻源产品先进入这里</span></div><em>' + pool.length + ' 个</em></div>';
-    h += '<div class="out-container out-pool" data-outstage="寻源中">' + (pool.length ? pool.map(outBallHtml).join('') : '<div class="out-empty">把产品拖到这里开始寻源</div>') + '</div></div>';
+    h += '<div class="out-pool-block"><div class="out-block-head"><div><b>寻源池</b></div><em>' + pool.length + ' 个</em></div>';
+    h += '<div class="out-container out-pool" data-outstage="寻源中">' + (pool.length ? pool.map(outBallHtml).join('') : '') + '</div></div>';
 
     h += '<div class="out-lower"><div class="out-bowls">';
     [1, 2, 3, 4].forEach(function (idx) {
@@ -2266,58 +3493,123 @@ function outOrderedBalls(arr, prog) {
     return h;
   }
 
-  var COLOR_STATUSES = ['延期', '延期风险', '正常', '取消', '未启动'];
+  var COLOR_STATUSES = ['延期', '延期风险', '正常', '取消', '未开展'];
   function colorStatus(c) {
     if (COLOR_STATUSES.indexOf(c.status) >= 0) return c.status;
-    if (c.status === '暂停') return '未启动';
+    if (c.status === '未启动' || c.status === '暂停') return '未开展';
     var s = poolState({ status: c.status, done: c.done, plan: c.due });
-    return s === 'delay' ? '延期' : s === 'risk' ? '延期风险' : s === 'cancel' ? '取消' : (s === 'planned' || s === 'paused') ? '未启动' : '正常';
+    return s === 'delay' ? '延期' : s === 'risk' ? '延期风险' : s === 'cancel' ? '取消' : (s === 'planned' || s === 'paused') ? '未开展' : '正常';
   }
   function colorStatusChip(status) {
-    var cls = status === '延期' ? 'delay' : status === '延期风险' ? 'risk' : status === '取消' ? 'cancel' : status === '未启动' ? 'planned' : 'done';
+    var cls = status === '延期' ? 'delay' : status === '延期风险' ? 'risk' : status === '取消' ? 'cancel' : status === '未开展' ? 'planned' : 'done';
     return chip(cls, status);
+  }
+  function isColorDone(c) { return c.done === '已完成'; }
+  function isColorOpen(c) { return c.done !== '已完成'; }
+  function isColorDoing(c) { return c.done !== '已完成' && colorStatus(c) === '正常'; }
+  function isColorDelayed(c) { return c.done !== '已完成' && (colorStatus(c) === '延期' || colorStatus(c) === '延期风险'); }
+  function colorMonthStats() {
+    var map = {};
+    var ensure = function (key) {
+      if (!key) return null;
+      if (!map[key]) map[key] = { key: key, label: key.replace('-', '.'), short: (+key.slice(5)) + '月', planned: 0, done: 0, onTime: 0 };
+      return map[key];
+    };
+    (D.meta.months || []).forEach(function (m) { ensure(m.key); });
+    D.colors.forEach(function (c) {
+      var d = ensure(c.due ? String(c.due).slice(0, 7) : '');
+      if (!d) return;
+      d.planned++;
+      if (c.done === '已完成') {
+        d.done++;
+        if (c.finish && c.due && c.finish <= c.due) d.onTime++;
+      }
+    });
+    return Object.keys(map).sort().map(function (k) {
+      var d = map[k];
+      d.rate = d.planned ? Math.round(d.done / d.planned * 100) : 0;
+      d.onTimeRate = d.planned ? Math.round(d.onTime / d.planned * 100) : 0;
+      return d;
+    });
   }
   function viewColor() {
     var st = state.color;
+    var curKey = currentMonthKey();
     var spus = uniq(D.colors.map(function (c) { return c.spu; }));
     var depts = uniq(D.colors.map(function (c) { return c.dept; }));
     var list = D.colors.filter(function (c) {
       var cs = colorStatus(c);
-      if (st.spu && c.spu !== st.spu) return false;
-      if (st.status && cs !== st.status) return false;
-      if (st.dept && c.dept !== st.dept) return false;
+      if (!msHas(c.spu, st.spu)) return false;
+      if (!msHas(cs, st.status)) return false;
+      if (!msHas(c.dept, st.dept)) return false;
+      if (st.quick === 'done' && !isColorDone(c)) return false;
+      if (st.quick === 'doing' && !isColorDoing(c)) return false;
+      if (st.quick === 'open' && !isColorOpen(c)) return false;
+      if (st.quick === 'delay' && !isColorDelayed(c)) return false;
       if (st.q && (c.spu + ' ' + c.color + ' ' + c.ctype + ' ' + c.ref + ' ' + c.note).toLowerCase().indexOf(st.q.toLowerCase()) < 0) return false;
       return true;
     });
-    list.sort(function (a, b) {
-      var sa = a.done === '已完成' ? 2 : 1, sb = b.done === '已完成' ? 2 : 1;
-      if (sa !== sb) return sa - sb;
-      return String(a.due || '9999').localeCompare(String(b.due || '9999'));
-    });
-    var done = D.colors.filter(function (c) { return c.done === '已完成'; }).length;
-    var doing = D.colors.filter(function (c) { return c.done !== '已完成' && c.status === '正常'; }).length;
-    var paused = D.colors.filter(function (c) { return colorStatus(c) === '未启动'; }).length;
+    var colorSortVal = function (c, key) {
+      if (key === 'spu') return c.spu || '';
+      if (key === 'color') return c.color || '';
+      if (key === 'ctype') return c.ctype || '';
+      if (key === 'dept') return c.dept || '';
+      if (key === 'due') return c.due || null;
+      if (key === 'trial') return c.trial || '';
+      if (key === 'finish') return c.finish || null;
+      if (key === 'cycle') {
+        if (c.done === '已完成' && c.request && c.finish) return diffDays(c.request, c.finish);
+        return c.due ? diffDays(TODAY, c.due) : null;
+      }
+      if (key === 'status') return colorStatus(c);
+      if (key === 'done') return c.done || '';
+      if (key === 'note') return c.note || '';
+      return '';
+    };
+    list.sort(function (a, b) { return sortCompare(colorSortVal(a, st.col), colorSortVal(b, st.col), st.dir || 1); });
+    var done = D.colors.filter(isColorDone).length;
+    var delayed = D.colors.filter(isColorDelayed).length;
+    var open = D.colors.filter(isColorOpen).length;
+    var monthOpen = D.colors.filter(function (c) { return isColorOpen(c) && c.due && String(c.due).slice(0, 7) === curKey; }).length;
+    var monthDelayed = D.colors.filter(function (c) { return isColorDelayed(c) && c.due && String(c.due).slice(0, 7) === curKey; }).length;
+    var ccs = colorCycleStats();
 
-    var h = '<div class="page-head"><div><h2>产品配色需求与交付</h2><p>按需求部门与 SPU 跟踪配色进度，色卡色块仅按色名近似显示，最终以实物为准。</p></div><div class="head-meta"><div><span>需求总数</span><b>' + D.colors.length + '</b></div><div><span>已完成</span><b>' + done + '</b></div><div><span>平均周期</span><b>' + avgColorCycle() + ' 天</b></div></div></div>';
+    var monthStats = colorMonthStats();
+    var curDate = parse(curKey + '-01');
+    var prevKey = curDate ? iso(addMonthsDate(curDate, -1)).slice(0, 7) : '';
+    var curStat = monthStats.filter(function (d) { return d.key === curKey; })[0] || null;
+    var prevStat = monthStats.filter(function (d) { return d.key === prevKey; })[0] || null;
+    var curRate = curStat && curStat.planned ? curStat.onTimeRate : null;
+    var prevRate = prevStat && prevStat.planned ? prevStat.onTimeRate : null;
+    var rateDelta = curRate != null && prevRate != null ? curRate - prevRate : null;
+    var cmpTxt = rateDelta == null ? '环比上月 —' : rateDelta > 0 ? '↑ 环比上月 +' + rateDelta + '%' : rateDelta < 0 ? '↓ 环比上月 ' + rateDelta + '%' : '→ 环比上月持平';
+    var doneColors = D.colors.filter(function (c) { return c.done === '已完成' && c.due && c.finish; });
+    var allOnTime = doneColors.filter(function (c) { return c.finish <= c.due; }).length;
+    var allRate = doneColors.length ? Math.round(allOnTime / doneColors.length * 100) : 0;
+    var onTimeFoot = '<span style="display:block;white-space:normal;line-height:1.5">' + cmpTxt + '<br>全部项目按时完成率 ' + allRate + '%</span>';
 
-    h += '<div class="kpis" style="grid-template-columns:repeat(4,minmax(0,1fr))">';
+    var h = '';
+
+    h += '<div class="kpis" style="grid-template-columns:repeat(6,minmax(0,1fr))">';
     h += kpi('配色需求', D.colors.length, '条', 'info', '01', '覆盖 ' + spus.length + ' 个 SPU');
-    h += kpi('已完成', done, '条', 'ok', '02', '完成率 ' + pct(done, D.colors.length) + '%');
-    h += kpi('进行中', doing, '条', 'warm', '03', '正常推进中的需求');
-    h += kpi('未启动', paused, '条', 'mute', '04', '尚未启动的配色需求');
+    h += kpi('已完成', done, '条', 'ok', '02', '完成率 ' + pct(done, D.colors.length) + '%', 'color-quick', '', '', 'done');
+    h += kpi('未完成', open, '条', 'warm', '03', '本月未完成 ' + monthOpen + ' 条', 'color-quick', '', '', 'open');
+    h += kpi('延期未完成', delayed, '条', 'mute', '04', '本月延期未完成 ' + monthDelayed + ' 条', 'color-quick', '', '', 'delay');
+    h += kpi('按时完成率', curRate == null ? '—' : curRate, curRate == null ? '' : '%', 'ok', '05', onTimeFoot, 'color-ontime');
+    h += kpi('平均周期', ccs.avg, '天', 'info', '06', '最长 ' + (ccs.max == null ? '—' : ccs.max + ' 天') + ' · 最短 ' + (ccs.min == null ? '—' : ccs.min + ' 天'), 'color-cycle-top');
     h += '</div>';
 
     h += '<div class="toolbar"><div class="field no-caret"><input id="color-q" type="search" placeholder="搜索 SPU / 颜色 / 参考" value="' + esc(st.q) + '"></div>';
-    h += selectField('color-spu', '全部 SPU', spus.map(function (s) { return [s, s]; }), st.spu);
-    h += selectField('color-status', '全部状态', COLOR_STATUSES.map(function (s) { return [s, s]; }), st.status);
-    h += selectField('color-dept', '全部需求部门', depts.map(function (s) { return [s, s]; }), st.dept);
+    h += multiField('color-spu', '全部 SPU', spus.map(function (s) { return [s, s]; }), st.spu);
+    h += multiField('color-status', '全部状态', COLOR_STATUSES.map(function (s) { return [s, s]; }), st.status);
+    h += multiField('color-dept', '全部需求部门', depts.map(function (s) { return [s, s]; }), st.dept);
     h += resetBtn('color');
     h += '<button class="btn primary" data-act="color-add">＋ 新增项目</button>';
     h += '<button class="btn" data-act="open-recycle">回收站' + (APP.recycle.length ? ' (' + APP.recycle.length + ')' : '') + '</button>';
     h += '<div class="spacer"></div><span class="count-pill">显示 <b>' + list.length + '</b> / ' + D.colors.length + '</span></div>';
 
     h += '<div class="panel"><div class="panel-body flush"><div class="table-scroll"><table class="tbl"><thead><tr>';
-    h += '<th>SPU</th><th>颜色</th><th>项目类型</th><th>需求部门</th><th>期望交付</th><th>试色方式</th><th>完成时间</th><th>周期 / 剩余</th><th>状态</th><th>备注</th><th>操作</th>';
+    h += sortTh('color', 'spu', 'SPU') + sortTh('color', 'color', '颜色') + sortTh('color', 'ctype', '项目类型') + sortTh('color', 'dept', '需求部门') + sortTh('color', 'due', '期望交付') + sortTh('color', 'trial', '试色方式') + sortTh('color', 'finish', '完成时间') + sortTh('color', 'cycle', '周期 / 剩余') + sortTh('color', 'status', '状态') + sortTh('color', 'done', '完成情况') + sortTh('color', 'note', '备注') + '<th>操作</th>';
     h += '</tr></thead><tbody>';
     list.forEach(function (c) {
       var s = poolState({ status: c.status, done: c.done, plan: c.due });
@@ -2325,7 +3617,7 @@ function outOrderedBalls(arr, prog) {
       var left = c.due ? diffDays(TODAY, c.due) : null;
       h += '<tr data-act="open-color" data-id="' + c.id + '">';
       h += '<td class="name">' + esc(c.spu) + '</td>';
-      h += '<td><span class="swatch" style="' + colorStyle(c.color) + '"></span> <b style="font-weight:600">' + esc(c.color) + '</b>' + (c.ref ? '<small style="display:block;color:var(--faint);font-size:9.5px;margin-left:20px">' + esc(c.ref) + '</small>' : '') + '</td>';
+      h += '<td><span class="swatch" style="' + colorStyle(c.color, c.ref) + '"></span> <b style="font-weight:600">' + esc(c.color) + '</b>' + (c.ref ? '<small style="display:block;color:var(--faint);font-size:9.5px;margin-left:20px">' + esc(c.ref) + '</small>' : '') + '</td>';
       h += '<td class="muted nowrap">' + esc(c.ctype) + '</td>';
       h += '<td class="nowrap">' + esc(c.dept) + '</td>';
       h += '<td class="num">' + fmt(c.due) + '</td>';
@@ -2333,11 +3625,12 @@ function outOrderedBalls(arr, prog) {
       h += '<td class="num">' + fmt(c.finish) + '</td>';
       h += '<td class="num ' + (c.done === '已完成' ? 'days-done' : (left != null && left < 0 ? 'days-hot' : '')) + '">' + (c.done === '已完成' ? (cyc != null ? cyc + ' 天' : '—') : left == null ? '—' : left < 0 ? '延期 ' + Math.abs(left) + ' 天' : '剩 ' + left + ' 天') + '</td>';
       h += '<td>' + colorStatusChip(colorStatus(c)) + '</td>';
+      h += '<td class="nowrap">' + doneTag(c.done) + '</td>';
       h += '<td class="ellip" title="' + esc(c.note) + '">' + esc(c.note || '—') + '</td>';
-      h += '<td><div class="row-actions"><button data-act="color-edit" data-id="' + esc(c.id) + '">编辑</button><button data-act="color-del" data-id="' + esc(c.id) + '">删除</button></div></td>';
+      h += '<td><div class="row-actions"><button data-act="color-del" data-id="' + esc(c.id) + '">删除</button></div></td>';
       h += '</tr>';
     });
-    if (!list.length) h += '<tr><td colspan="11"><div class="empty"><b>没有匹配的配色需求</b>调整筛选条件试试</div></td></tr>';
+    if (!list.length) h += '<tr><td colspan="12"><div class="empty"><b>没有匹配的配色需求</b>调整筛选条件试试</div></td></tr>';
     h += '</tbody></table></div></div></div>';
     return h;
   }
@@ -2350,7 +3643,77 @@ function outOrderedBalls(arr, prog) {
     ['薰衣草', '#A997C9'], ['紫', '#7C5AA5'], ['咖啡', '#5C4232'], ['咖', '#5C4232'], ['棕', '#6E4B36'],
     ['米', '#E4D6B4'], ['灰棕', '#7A6653'], ['黑', '#1E1E1C']
   ];
-  function colorStyle(name) {
+  var PANTONE_HEX = {
+    '186C': '#C8102E', '185C': '#E4002B', '187C': '#C60C30', '200C': '#BA0B2F',
+    '202C': '#862633', '234C': '#A2006D', '268C': '#753BBD', '286C': '#0033A0',
+    '293C': '#003DA5', '300C': '#005EB8', '306C': '#00B5E2', '320C': '#009CA6',
+    '348C': '#00843D', '354C': '#00B140', '375C': '#97D700', '382C': '#C4D600',
+    '420C': '#C7C9C7', '421C': '#B0B3B2', '422C': '#9EA2A2', '423C': '#898D8D',
+    '424C': '#717575', '425C': '#54585A', '426C': '#25282A', '427C': '#D0D3D4',
+    '428C': '#ADB0B2', '429C': '#8A8D8F', '430C': '#7C878E', '431C': '#5B6770',
+    '432C': '#333F48', '433C': '#1D252C', '438C': '#3D3935', '469C': '#6B4F3A',
+    '484C': '#9A3324', '485C': '#DA291C', '497C': '#3E2B2B', '532C': '#1F2A2C',
+    '547C': '#003A4F', '549C': '#6BA5B4', '550C': '#5C8F9C', '552C': '#9BB8C3',
+    '561C': '#1F5A4A', '562C': '#006A52', '563C': '#00A499', '564C': '#52B5A8',
+    '568C': '#00A6A0', '570C': '#6CC24A', '574C': '#4A5C2A', '575C': '#6B7F2E',
+    '576C': '#7C9A34', '577C': '#A3BE6C', '578C': '#D5DDA5', '581C': '#7A7A2E',
+    '582C': '#9E9E2D', '583C': '#C4C43C', '584C': '#E0E05A', '585C': '#F0F05A',
+    '586C': '#F5F58C', '600C': '#F2F0A1', '601C': '#F0EB9C', '602C': '#E8E0A0',
+    '603C': '#F2E6A0', '604C': '#F5E6A0', '605C': '#F5E0A0', '606C': '#F5DAA0',
+    '607C': '#F5D5A0', '608C': '#F5C9A0', '609C': '#F5BFA0', '610C': '#E8A87C',
+    '611C': '#D99C4A', '612C': '#C49A00', '613C': '#B38E00', '614C': '#9E8200',
+    '615C': '#8A7500', '616C': '#7A6A00', '617C': '#6B5E00', '618C': '#5A5000',
+    '619C': '#4A4300', '620C': '#3D3800', '621C': '#D1D5D0', '622C': '#B4B9B8',
+    '623C': '#9AA0A0', '624C': '#7C8383', '625C': '#5E6668', '626C': '#3E484A',
+    '627C': '#29353A', '628C': '#C5DCE0', '629C': '#A3CBD3', '630C': '#7FB2C0',
+    '631C': '#5A9AAA', '632C': '#3A7F90', '633C': '#006B7D', '634C': '#005A6B',
+    '635C': '#A5D8D8', '636C': '#7FC7D0', '637C': '#5AB8C5', '638C': '#00A9C0',
+    '639C': '#0099B5', '640C': '#0089A7', '641C': '#006B8A', '642C': '#D1DDE3',
+    '643C': '#B8C9D0', '644C': '#9AAEB8', '645C': '#7A94A0', '646C': '#5A7684',
+    '647C': '#3E5B6B', '648C': '#1F3E4A', '649C': '#E0E3E5', '650C': '#C7CDD1',
+    '651C': '#A9B3BA', '652C': '#8593A0', '653C': '#5A6B7A', '654C': '#1F3A50',
+    '655C': '#0F2A3A', '656C': '#DCE5F0', '657C': '#B8CDE0', '658C': '#8AA9C9',
+    '659C': '#5A85B5', '660C': '#2A5A9A', '661C': '#003A7A', '662C': '#002A5A',
+    '663C': '#E0D0E3', '664C': '#C9B8D0', '665C': '#A997B8', '666C': '#8A75A0',
+    '667C': '#5A4A7A', '668C': '#3A2A5A', '669C': '#2A1F4A', '670C': '#F5E0EF',
+    '671C': '#F0C9E0', '672C': '#E8A9D0', '673C': '#E07FB8', '674C': '#C95A9A',
+    '675C': '#A93A7A', '676C': '#8A2A5A', '677C': '#F5DDE3', '678C': '#F0C9D0',
+    '679C': '#E8B0C0', '680C': '#D99AA8', '681C': '#C77A8A', '682C': '#A95A6B',
+    '683C': '#8A3A4A', '684C': '#F0D9D9', '685C': '#E8C7C7', '686C': '#D9B0B0',
+    '687C': '#C79999', '688C': '#B87F7F', '689C': '#9A5A5A', '690C': '#7A3A3A',
+    '7518C': '#6D4C3D', 'COOLGRAY1C': '#D9D9D6', 'COOLGRAY2C': '#D0D1CF',
+    'COOLGRAY3C': '#C8C9C7', 'COOLGRAY4C': '#BBBCBC', 'COOLGRAY5C': '#A9ABAD',
+    'COOLGRAY6C': '#9B9D9F', 'COOLGRAY7C': '#8E9092', 'COOLGRAY8C': '#828487',
+    'COOLGRAY9C': '#747678', 'COOLGRAY10C': '#67696B', 'COOLGRAY11C': '#5A5C5E'
+  };
+  function colorFromRef(ref) {
+    var s = String(ref || '').trim();
+    if (!s) return null;
+    var hm = s.match(/#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/);
+    if (!hm) hm = s.match(/\b(?:HEX|RGB)\s*[:：]?\s*([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/i);
+    if (!hm && /^[0-9a-fA-F]{6}$/.test(s)) hm = [s, s];
+    if (hm) {
+      var hex = hm[1];
+      if (hex.length === 3) hex = hex.split('').map(function (c) { return c + c; }).join('');
+      return '#' + hex.toUpperCase();
+    }
+    var u = s.toUpperCase();
+    var gray = u.match(/(?:COOL|WARM)\s*GRAY\s*(\d{1,2})\s*C?/);
+    if (gray) {
+      var gk = (u.indexOf('WARM') >= 0 ? 'WARMGRAY' : 'COOLGRAY') + (+gray[1]) + 'C';
+      if (PANTONE_HEX[gk]) return PANTONE_HEX[gk];
+    }
+    var pm = u.match(/(?:(?:PANTONE|潘通)\s*)?(?:SOLID\s*COATED\s*)?([A-Z]*\s*\d{3,4})\s*[CU]?\b/);
+    if (pm) {
+      var code = pm[1].replace(/\s+/g, '');
+      var key = /[A-Z]$/.test(code) ? code : code + 'C';
+      if (PANTONE_HEX[key]) return PANTONE_HEX[key];
+    }
+    return null;
+  }
+  function colorStyle(name, ref) {
+    var refHex = colorFromRef(ref);
+    if (refHex) return 'background:' + refHex;
     var n = String(name || '');
     if (n.indexOf('透') >= 0) {
       return 'background:repeating-linear-gradient(45deg,#E6E2D6 0 3px,#CBD8D1 3px 6px)';
@@ -2382,6 +3745,38 @@ function outOrderedBalls(arr, prog) {
   }
 
   /* ---------------- 页面：WBS ---------------- */
+  function openWbsEditorFromBoard(wbsName) {
+    var w = findWbsExactOrAlias(wbsName) || findWbs(wbsName);
+    if (!w) return;
+    var meta = wbsProjectMeta(w.name);
+    var plan = meta && meta.plan ? meta.plan : (wbsPlanDate(w) || '');
+    var months = wbsTemplateMonths(w) || '6';
+    var delayRecs = meta ? delayRecordsOf(meta) : ((APP.delayRecords || {})[w.name] || []);
+    openWbsEditor({
+      name: w.name,
+      type: meta ? meta.type : '',
+      plan: plan,
+      months: months,
+      anchor: '5.4',
+      anchorDate: plan,
+      phases: cloneObj(w.phases),
+      delayRecords: cloneObj(delayRecs || []),
+      onSave: function (res) {
+        applyWbsPhases(w.name, res.phases, res.months);
+        var projName = meta ? meta.name : w.name;
+        if (res.plan) {
+          APP.mapPlan[projName] = res.plan;
+          D.pool.forEach(function (p) { if (p.name === projName) { p.plan = res.plan; APP.poolPatches[p.id] = cloneObj(p); } });
+          D.keyProjects.forEach(function (k) { if (k.name === projName) { k.plan = res.plan; APP.keyPatches[k.id] = cloneObj(k); } });
+        }
+        if (res.delayRecords) setProjectDelayRecords(projName, res.delayRecords);
+        appSave();
+        state.wbs.proj = w.name;
+        render();
+        toast('WBS 进度已更新');
+      }
+    });
+  }
   function viewWbs() {
     var st = state.wbs;
     var proj = D.wbs.filter(function (w) { return w.name === st.proj; })[0] || D.wbs[0];
@@ -2390,7 +3785,7 @@ function outOrderedBalls(arr, prog) {
     var meta = wbsProjectMeta(proj.name);
     var riskN = stat.tasks.filter(taskRisk).length;
 
-    var h = '<div class="page-head"><div><h2>项目 WBS 月度任务清单</h2><p>按阶段拆解到月，勾选完成情况可临时标记（保存在本浏览器），并自动刷新完成率。</p></div><div class="head-meta"><div><span>WBS 项目</span><b>' + D.wbs.length + '</b></div><div><span>任务总数</span><b>' + D.wbs.reduce(function (n, w) { return n + flattenWbs(w).length; }, 0) + '</b></div></div></div>';
+    var h = '<div class="page-head"><div><h2>项目 WBS 月度任务清单</h2></div><div class="head-meta"><div><span>WBS 项目</span><b>' + D.wbs.length + '</b></div><div><span>任务总数</span><b>' + D.wbs.reduce(function (n, w) { return n + flattenWbs(w).length; }, 0) + '</b></div></div></div>';
 
     h += '<div class="wbs-layout">';
 
@@ -2428,7 +3823,7 @@ function outOrderedBalls(arr, prog) {
         var wpri = (wm && wm.priority) || w.priority;
         h += '<div class="wp-top"><div class="wp-name-row">' + wbsMonthBlock(wbsPlanDate(w)) + '<b class="wp-title">' + (isKeyWbsName(w.name) ? '⭐' : '') + esc(w.name) + '</b></div>' + (wpri ? tag(wpri, wpri === 'P0' ? 'rust' : 'amber') : '') + '<span class="wbs-del" data-wbsdel="' + esc(w.name) + '" title="删除 WBS">×</span></div>';
         h += '<div class="wp-tags">' + (wm ? typeTag(wm.type) + personTag(wm.owner) : '') + '</div>';
-        h += '<div class="wp-sub"><div class="bar thin"><i class="' + (s.late ? 'delay' : wr ? 'risk' : '') + '" style="width:' + s.pct + '%"></i></div><em>' + s.pct + '%</em></div>';
+        h += '<div class="wp-sub"><div class="bar thin"><i class="' + (s.late ? 'delay' : wr ? 'risk' : '') + '" style="width:' + s.pct + '%"></i></div><em>' + s.pct + '%</em><span style="margin-left:6px;font-size:10.5px;color:var(--brand);cursor:pointer;flex:none" data-wbsedit="' + esc(w.name) + '" title="编辑 WBS 进度">✎ 编辑</span></div>';
         h += '</button>';
       });
     }
@@ -2474,12 +3869,22 @@ function outOrderedBalls(arr, prog) {
     var y = +month.slice(0, 4), mo = +month.slice(5, 7);
     var start = month + '-01', end = iso(new Date(y, mo, 0));
     var rows = [];
+    var delayMap = {};
     D.wbs.slice().sort(function (a, b) { return a.name.localeCompare(b.name, 'zh'); }).forEach(function (w) {
       var wm = wbsProjectMeta(w.name);
       sortedPhases(w).forEach(function (ph) {
         ph.tasks.map(taskEff).forEach(function (t) {
-          if (!t.start || !t.end) return;
-          if (t.end < start || t.start > end) return;
+          var due = t.end || t.start;
+          var inMonth = !!(due && due >= start && due <= end);
+          if (!inMonth && t.taskKey) {
+            if (!delayMap[w.name]) delayMap[w.name] = delayedTaskMap(w.name);
+            var views = delayMap[w.name][t.taskKey] || [];
+            inMonth = views.some(function (v) {
+              var vd = v.end || v.start;
+              return !!vd && vd >= start && vd <= end;
+            });
+          }
+          if (!inMonth) return;
           rows.push({ w: w, ph: ph, t: t, wm: wm });
         });
       });
@@ -2496,19 +3901,22 @@ function outOrderedBalls(arr, prog) {
     }
     st.month = month;
     var rows = monthTaskRows(month);
+    var dmCache = {};
     var h = '<div class="panel-body">';
     h += '<div class="table-scroll"><table class="tbl task-tbl"><thead><tr><th style="width:96px">产品/项目</th><th style="width:52px">序号</th><th>任务</th><th style="width:120px">责任部门</th><th style="width:54px">工时</th><th style="width:168px">计划时间</th><th style="width:112px">实际完成</th><th style="width:104px">状态</th><th style="width:82px">完成情况</th></tr></thead><tbody>';
     rows.forEach(function (r) {
-      var t = r.t, isDone = t.done === '已完成';
+      var t = r.t, isDone = t.done === '已完成', stt = taskStatus(t);
+      var dm = dmCache[r.w.name] || (dmCache[r.w.name] = delayedTaskMap(r.w.name));
+      var dviews = dm[t.taskKey] || [];
       h += '<tr class="' + (t.notDo ? 'notdo' : t.late ? 'overdue' : taskRisk(t) ? 'risk' : '') + '" data-act="goto-wbs" data-id="' + esc(r.w.name) + '">';
       h += '<td class="name" style="white-space:normal;word-break:break-all">' + (isKeyWbsName(r.w.name) ? '⭐' : '') + esc(r.w.name) + '</td>';
       h += '<td class="num faint">' + esc(t.seq) + '</td>';
       h += '<td class="t-name"><small>' + esc(r.ph.name) + '</small>' + (t.milestone ? '<span class="ms">★</span>' : '') + esc(t.name) + (t.output ? '<small>' + esc(t.output) + '</small>' : '') + '</td>';
       h += '<td class="muted" style="font-size:10.5px">' + esc(t.dept) + '</td>';
-      h += '<td class="num">' + (t.days == null ? '—' : t.days) + '</td>';
-      h += '<td class="num" style="font-size:10.5px">' + fmt(t.start) + '<span class="faint"> → </span>' + fmt(t.end) + '</td>';
+      h += '<td class="num">' + (t.days == null ? '—' : t.days) + dviews.map(function (v) { return '<small class="delay-sub">' + esc(v.seq) + '次延期：' + v.days + ' 天</small>'; }).join('') + '</td>';
+      h += '<td class="num" style="font-size:10.5px">' + fmt(t.start) + '<span class="faint"> → </span>' + fmt(t.end) + dviews.map(function (v) { return '<small class="delay-sub">' + esc(v.seq) + '次延期：' + fmt(v.start) + ' → ' + fmt(v.end) + '</small>'; }).join('') + '</td>';
       h += '<td><input class="date-in" type="date" value="' + esc(t.actual || '') + '" data-wbsactual="' + esc(t.taskKey) + '" title="点击选择实际完成日期"></td>';
-      h += '<td class="nowrap">' + statusSelectHtml(t) + '</td>';
+      h += '<td class="nowrap">' + tag(stt.text, stt.cls) + '</td>';
       h += '<td><button class="done-toggle ' + (isDone ? 'on' : '') + '" data-wbsdone="' + esc(t.taskKey) + '"' + (t.notDo ? ' disabled' : '') + '><span class="box"></span>' + (isDone ? '已完成' : '未完成') + '</button></td>';
       h += '</tr>';
     });
@@ -2527,6 +3935,7 @@ function outOrderedBalls(arr, prog) {
 
   function renderTaskList(proj, st) {
     var h = '';
+    var delayMap = delayedTaskMap(proj.name);
     sortedPhases(proj).forEach(function (ph, pi) {
       var tasks = filterWbsTasks(ph.tasks.map(taskEff), st.only || 'all');
       if (!tasks.length) return;
@@ -2534,10 +3943,30 @@ function outOrderedBalls(arr, prog) {
       var done = activeTasks.filter(function (t) { return t.done === '已完成'; }).length;
       var late = activeTasks.filter(function (t) { return t.late; }).length;
       var risky = activeTasks.filter(taskRisk).length;
+      var allPhaseTasks = ph.tasks.map(taskEff);
+      var pStarts = allPhaseTasks.map(function (t) { return t.start; }).filter(Boolean).sort();
+      var pEnds = allPhaseTasks.map(function (t) { return t.end; }).filter(Boolean).sort();
+      var pRange = (pStarts.length && pEnds.length) ? fmt(pStarts[0]) + ' → ' + fmt(pEnds[pEnds.length - 1]) : '';
+      var phaseDelayMap = {};
+      allPhaseTasks.forEach(function (t) {
+        (delayMap[t.taskKey] || []).forEach(function (v) {
+          var key = String(v.seq);
+          if (!phaseDelayMap[key]) phaseDelayMap[key] = { seq: v.seq, end: v.end };
+          else if (v.end > phaseDelayMap[key].end) phaseDelayMap[key].end = v.end;
+        });
+      });
+      var delayLines = '';
+      if (pStarts.length) {
+        delayLines = Object.keys(phaseDelayMap).sort(function (a, b) { return (+a || 0) - (+b || 0); }).map(function (k) {
+          var d = phaseDelayMap[k];
+          return '<span style="color:#C62828">' + esc(d.seq) + '次延期：' + fmt(pStarts[0]) + ' → ' + fmt(d.end) + '</span>';
+        }).join('');
+      }
+      var planBlock = pRange ? '<span style="display:inline-flex;flex-direction:row;align-items:center;gap:10px;flex-wrap:wrap;margin-left:8px;font-size:10.5px;color:#000;font-weight:400"><span>' + pRange + '</span>' + delayLines + '</span>' : '';
       var closed = st.closed[ph.name] ? ' closed' : '';
       h += '<div class="phase' + closed + '" data-phase="' + esc(ph.name) + '">';
       h += '<div class="phase-head" data-act="toggle-phase" data-phase="' + esc(ph.name) + '">';
-      h += '<span class="ph-no">' + (pi + 1) + '</span><b>' + esc(ph.name) + '</b>';
+      h += '<span class="ph-no">' + (pi + 1) + '</span><b>' + esc(ph.name) + '</b>' + planBlock;
       if (late) h += tag(late + ' 延期', 'rust');
       if (risky) h += tag(risky + ' 延期风险', 'amber');
       h += '<div class="bar thin"><i class="' + (late ? 'delay' : risky ? 'risk' : '') + '" style="width:' + pct(done, activeTasks.length) + '%"></i></div>';
@@ -2546,14 +3975,15 @@ function outOrderedBalls(arr, prog) {
       tasks.forEach(function (t) {
         var isDone = t.done === '已完成';
         var stt = taskStatus(t);
+        var dviews = delayMap[t.taskKey] || [];
         h += '<tr class="' + (t.notDo ? 'notdo' : t.late ? 'overdue' : taskRisk(t) ? 'risk' : '') + '">';
         h += '<td class="num faint">' + esc(t.seq) + '</td>';
         h += '<td class="t-name">' + (t.milestone ? '<span class="ms">★</span>' : '') + esc(t.name) + (t.output ? '<small>' + esc(t.output) + (t.note ? ' · ' + esc(t.note) : '') + '</small>' : (t.note ? '<small>' + esc(t.note) + '</small>' : '')) + '</td>';
         h += '<td class="muted" style="font-size:10.5px">' + esc(t.dept) + '</td>';
-        h += '<td class="num">' + (t.days == null ? '—' : t.days) + '</td>';
-        h += '<td class="num" style="font-size:10.5px">' + fmt(t.start) + '<span class="faint"> → </span>' + fmt(t.end) + '</td>';
+        h += '<td class="num">' + (t.days == null ? '—' : t.days) + dviews.map(function (v) { return '<small class="delay-sub">' + esc(v.seq) + '次延期：' + v.days + ' 天</small>'; }).join('') + '</td>';
+        h += '<td class="num" style="font-size:10.5px">' + fmt(t.start) + '<span class="faint"> → </span>' + fmt(t.end) + dviews.map(function (v) { return '<small class="delay-sub">' + esc(v.seq) + '次延期：' + fmt(v.start) + ' → ' + fmt(v.end) + '</small>'; }).join('') + '</td>';
         h += '<td><input class="date-in" type="date" value="' + esc(t.actual || '') + '" data-wbsactual="' + esc(t.taskKey) + '" title="点击选择实际完成日期"></td>';
-        h += '<td class="nowrap">' + statusSelectHtml(t) + '</td>';
+        h += '<td class="nowrap">' + tag(stt.text, stt.cls) + '</td>';
         h += '<td><button class="done-toggle ' + (isDone ? 'on' : '') + '" data-wbsdone="' + esc(t.taskKey) + '"' + (t.notDo ? ' disabled' : '') + '><span class="box"></span>' + (isDone ? '已完成' : '未完成') + '</button></td>';
         h += '</tr>';
       });
@@ -2566,6 +3996,7 @@ function outOrderedBalls(arr, prog) {
     var tasks = filterWbsTasks(flattenWbs(proj).map(taskEff), only || 'all')
       .filter(function (t) { return t.start && t.end; });
     if (!tasks.length) return '<div class="empty">当前筛选条件下没有计划时间，无法生成时间轴</div>';
+    var delayMap = delayedTaskMap(proj.name);
     var minD = tasks.reduce(function (a, t) { return t.start < a ? t.start : a; }, tasks[0].start);
     var maxD = tasks.reduce(function (a, t) { return t.end > a ? t.end : a; }, tasks[0].end);
     var min = parse(minD); min = new Date(min.getFullYear(), min.getMonth(), 1);
@@ -2589,7 +4020,27 @@ function outOrderedBalls(arr, prog) {
     sortedPhases(proj).forEach(function (ph, pi) {
       var rows = filterWbsTasks(ph.tasks.map(taskEff), only || 'all');
       if (!rows.length) return;
-      h += '<div class="gantt-phase"><span class="num">' + (pi + 1) + '</span>' + esc(ph.name) + '</div>';
+      var gAll = ph.tasks.map(taskEff);
+      var gs = gAll.map(function (t) { return t.start; }).filter(Boolean).sort();
+      var ge = gAll.map(function (t) { return t.end; }).filter(Boolean).sort();
+      var gRange = (gs.length && ge.length) ? fmt(gs[0]) + ' → ' + fmt(ge[ge.length - 1]) : '';
+      var gDelayMap = {};
+      gAll.forEach(function (t) {
+        (delayMap[t.taskKey] || []).forEach(function (v) {
+          var key = String(v.seq);
+          if (!gDelayMap[key]) gDelayMap[key] = { seq: v.seq, end: v.end };
+          else if (v.end > gDelayMap[key].end) gDelayMap[key].end = v.end;
+        });
+      });
+      var gDelayLines = '';
+      if (gs.length) {
+        gDelayLines = Object.keys(gDelayMap).sort(function (a, b) { return (+a || 0) - (+b || 0); }).map(function (k) {
+          var d = gDelayMap[k];
+          return '<span style="color:#C62828">' + esc(d.seq) + '次延期：' + fmt(gs[0]) + ' → ' + fmt(d.end) + '</span>';
+        }).join('');
+      }
+      var gPlanBlock = gRange ? '<span style="display:inline-flex;flex-direction:row;align-items:center;gap:10px;flex-wrap:wrap;margin-left:8px;font-size:10px;color:#000;font-weight:400"><span>' + gRange + '</span>' + gDelayLines + '</span>' : '';
+      h += '<div class="gantt-phase"><span class="num">' + (pi + 1) + '</span>' + esc(ph.name) + gPlanBlock + '</div>';
       rows.forEach(function (t) {
         h += '<div class="gantt-row" style="--n:' + months.length + '">';
         h += '<div class="g-label"><span class="seq">' + esc(t.seq) + '</span><b title="' + esc(t.name) + '">' + esc(t.name) + '</b></div>';
@@ -2631,18 +4082,19 @@ function outOrderedBalls(arr, prog) {
   function openModal(title, html) {
     $('#modalTitle').textContent = title;
     $('#modalBody').innerHTML = html;
+    var m = document.querySelector('.modal'); if (m) m.style.width = '';
     $('#modalMask').hidden = false;
   }
   function closeModal() {
     $('#modalMask').hidden = true;
-    var m = document.querySelector('.modal'); if (m) m.classList.remove('wide');
+    var m = document.querySelector('.modal'); if (m) { m.classList.remove('wide'); m.style.width = ''; }
   }
 
   var ANCHOR_STAGE = { '1.4': 0, '2.6': 1, '3.2': 2, '4.2': 3, '5.4': 4 };
 
   function planFromAnchor(months, code, dateStr) {
     var tpl = WBS_TPL[months];
-    var stageMap = months === 3 ? { '2.6': 0, '3.2': 1, '4.2': 2 } : ANCHOR_STAGE;
+    var stageMap = ANCHOR_STAGE;
     var idx = stageMap[code];
     if (!tpl || idx == null || !dateStr) return null;
     var anchorEnd = parse(dateStr);
@@ -2654,11 +4106,25 @@ function outOrderedBalls(arr, prog) {
     return iso(lastWd(target.getFullYear(), target.getMonth() + 1));
   }
 
+  function syncKeyFromPool(k, p) {
+    k.type = p.type; k.status = p.status; k.done = p.done;
+    k.owner = p.owner; k.plan = p.plan; k.actual = p.actual;
+    k.priority = p.priority; k.note = p.note;
+    k.started = p.started; k.founded = p.founded;
+    k.smallReview = p.smallReview; k.pilotReview = p.pilotReview;
+    return k;
+  }
   function ensureKey(p) {
     var k = D.keyProjects.filter(function (x) { return x.name === p.name; })[0];
-    if (!k) { k = poolToKey(p); D.keyProjects.push(k); }
+    if (!k) {
+      var orig = (D_ALL && D_ALL.keyProjects || []).filter(function (x) { return x.name === p.name; })[0];
+      k = orig ? cloneObj(orig) : poolToKey(p);
+      syncKeyFromPool(k, p);
+      D.keyProjects.push(k);
+    }
     p.isKey = true;
     APP.unkeyed = (APP.unkeyed || []).filter(function (n) { return n !== p.name; });
+    APP.mapPlan[p.name] = p.plan || null;
     APP.keyPatches[k.id] = cloneObj(k);
     return k;
   }
@@ -2667,21 +4133,550 @@ function outOrderedBalls(arr, prog) {
     if (APP.unkeyed.indexOf(name) < 0) APP.unkeyed.push(name);
   }
 
+  function wbsTemplateMonths(w) {
+    if (!w || !w.phases || !w.phases.length) return null;
+    if (w.phases.length === 3) return '4';
+    var six = w.phases.some(function (ph) {
+      return ph.tasks.some(function (t) { return String(t.name).indexOf('外发小试') >= 0; });
+    });
+    return six ? '6' : '4';
+  }
+  function wbsMatchesMonths(w, months) {
+    if (!w || !w.phases) return false;
+    var six = w.phases.some(function (ph) {
+      return ph.tasks.some(function (t) { return String(t.name).indexOf('外发小试') >= 0; });
+    });
+    if (months === '6') return w.phases.length === 5 && six;
+    return w.phases.length === 5 && !six;
+  }
+
+  var WBS_FORM_DRAFT = null;
+  var wbsEditorEl = null;
+  function closeWbsEditor() {
+    if (wbsEditorEl && wbsEditorEl.parentNode) wbsEditorEl.parentNode.removeChild(wbsEditorEl);
+    wbsEditorEl = null;
+    document.body.style.overflow = '';
+  }
+  function wbsDerivePhaseRange(ph) {
+    if (!ph.start || !ph.end) {
+      var ss = (ph.tasks || []).map(function (t) { return t.start; }).filter(Boolean).sort();
+      var ee = (ph.tasks || []).map(function (t) { return t.end; }).filter(Boolean).sort();
+      if (!ph.start) ph.start = ss.length ? ss[0] : null;
+      if (!ph.end) ph.end = ee.length ? ee[ee.length - 1] : null;
+    }
+    return ph;
+  }
+  function wbsProtectedMap(durs) {
+    var min = Math.min.apply(null, durs), map = {};
+    durs.forEach(function (d, i) { if (d === min) map[i] = true; });
+    if (Object.keys(map).length === durs.length) map = {};
+    return map;
+  }
+  function wbsFitDurs(durs, cap, protectMap) {
+    durs = durs.slice();
+    var total = durs.reduce(function (a, b) { return a + b; }, 0), guard = 0;
+    while (total > cap && guard++ < 5000) {
+      var big = -1;
+      for (var i = 0; i < durs.length; i++) if (!protectMap[i] && durs[i] > 1 && (big < 0 || durs[i] > durs[big])) big = i;
+      if (big < 0) break;
+      durs[big]--; total--;
+    }
+    while (total < cap && guard++ < 5000) {
+      var small = -1;
+      for (var j = 0; j < durs.length; j++) if (!protectMap[j] && (small < 0 || durs[j] > durs[small])) small = j;
+      if (small < 0) break;
+      durs[small]++; total++;
+    }
+    return durs;
+  }
+  function wbsScheduleBack(tasks, durs, endDate) {
+    var end = parse(endDate);
+    if (!end) return;
+    for (var i = tasks.length - 1; i >= 0; i--) {
+      var s = addWdBack(end, durs[i]);
+      tasks[i].start = iso(s); tasks[i].end = iso(end); tasks[i].days = durs[i];
+      tasks[i].month = s.getFullYear() + '年' + (s.getMonth() + 1) + '月';
+      end = prevWd(s);
+    }
+  }
+  function wbsScheduleForward(tasks, durs, startDate) {
+    var cur = parse(startDate);
+    if (!cur) return;
+    for (var i = 0; i < tasks.length; i++) {
+      var e = addWdForward(cur, durs[i] - 1);
+      tasks[i].start = iso(cur); tasks[i].end = iso(e); tasks[i].days = durs[i];
+      tasks[i].month = cur.getFullYear() + '年' + (cur.getMonth() + 1) + '月';
+      cur = nextWd(e);
+    }
+  }
+  function wbsReflowPhase(ph) {
+    if (!ph || ph.notDo || !ph.start || !ph.end) return;
+    var active = ph.tasks.filter(function (t) { return !t.notDo; });
+    if (!active.length) return;
+    var cap = Math.max(active.length, workdaysBetween(parse(ph.start), parse(ph.end)));
+    var durs = active.map(function (t) { return Math.max(1, +(t.days || 1)); });
+    wbsScheduleBack(active, wbsFitDurs(durs, cap, wbsProtectedMap(durs)), ph.end);
+  }
+  function wbsReflowAround(ph, taskIndex) {
+    if (!ph || ph.notDo || !ph.start || !ph.end) return;
+    var fixed = ph.tasks[taskIndex];
+    if (!fixed || fixed.notDo) return;
+    var active = ph.tasks.filter(function (t) { return !t.notDo; });
+    var pos = active.indexOf(fixed);
+    if (pos < 0) return;
+    var before = active.slice(0, pos), after = active.slice(pos + 1);
+    if (before.length) {
+      var bEnd = prevWd(parse(fixed.start));
+      var bCap = Math.max(before.length, workdaysBetween(parse(ph.start), bEnd));
+      var bDurs = before.map(function (t) { return Math.max(1, +(t.days || 1)); });
+      wbsScheduleBack(before, wbsFitDurs(bDurs, bCap, wbsProtectedMap(bDurs)), iso(bEnd));
+    }
+    if (after.length) {
+      var aStart = nextWd(parse(fixed.end));
+      var aCap = Math.max(after.length, workdaysBetween(aStart, parse(ph.end)));
+      var aDurs = after.map(function (t) { return Math.max(1, +(t.days || 1)); });
+      wbsScheduleForward(after, wbsFitDurs(aDurs, aCap, wbsProtectedMap(aDurs)), iso(aStart));
+    }
+  }
+  function openWbsEditor(ctx) {
+    var es = {
+      name: ctx.name || '', type: ctx.type || '', plan: ctx.plan || '',
+      months: ctx.months || '', anchor: ctx.anchor || '', anchorDate: ctx.anchorDate || '',
+      phases: null, delayRecords: cloneObj(ctx.delayRecords || []), ctx: ctx
+    };
+    if (ctx.phases && ctx.phases.length) {
+      es.phases = cloneObj(ctx.phases);
+      es.phases.forEach(function (ph) {
+        (ph.tasks || []).forEach(function (t) {
+          var eff = taskEff(t);
+          t.start = eff.start; t.end = eff.end; t.days = eff.days;
+          t.done = eff.done; t.actual = eff.actual; t.notDo = eff.notDo;
+          if (eff.status != null) t.status = eff.status;
+          delete t._delayStart; delete t._delayEnd;
+        });
+        wbsDerivePhaseRange(ph);
+        if (ph.notDo == null) ph.notDo = false;
+        ph.tasks.forEach(function (t) { if (t.notDo == null) t.notDo = false; });
+      });
+      if (es.anchor) {
+        var at0 = null;
+        es.phases.forEach(function (ph) { ph.tasks.forEach(function (t) { if (String(t.seq) === String(es.anchor)) at0 = t; }); });
+        if (at0 && at0.end) es.anchorDate = at0.end;
+      }
+    }
+    closeWbsEditor();
+    var mask = document.createElement('div');
+    mask.className = 'modal-mask';
+    mask.style.zIndex = '300';
+    mask.innerHTML = '<style>' +
+      '.wbs-editor-top{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;padding:14px;background:var(--surface-3);border:1px solid var(--border);border-radius:8px;margin-bottom:12px}' +
+      '.wbs-editor-top label{display:flex;flex-direction:column;gap:6px;font-size:11.5px;color:var(--text-2);font-weight:600}' +
+      '.wbs-editor-top select,.wbs-editor-top input{height:32px;border:1px solid var(--border-strong);border-radius:4px;background:var(--surface);color:var(--text);padding:4px 8px;font-size:12px;width:100%;box-sizing:border-box}' +
+      '.wbs-editor-hint{font-size:11.5px;color:var(--text-3);margin:0 0 10px;line-height:1.5}' +
+      '.wbs-editor-wrap{border:1px solid var(--border);border-radius:8px;overflow:auto;max-height:54vh;background:var(--surface)}' +
+      '.wbs-editor-table{width:100%;border-collapse:collapse;font-size:11.5px}' +
+      '.wbs-editor-table th{position:sticky;top:0;z-index:2;background:var(--surface-3);color:var(--text-2);font-size:11px;font-weight:600;text-align:left;padding:9px 10px;border-bottom:1px solid var(--border)}' +
+      '.wbs-editor-table td{padding:7px 10px;border-bottom:1px solid var(--border);vertical-align:middle}' +
+      '.wbs-editor-table tr.wbs-phase-row{background:var(--surface-3)}' +
+      '.wbs-editor-table tr.wbs-phase-row td{border-top:1px solid var(--border-strong);font-weight:600}' +
+      '.wbs-editor-table tr.wbs-task-row:hover{background:rgba(0,0,0,.025)}' +
+      '.wbs-editor-table input[type=date]{height:28px;width:132px;font-size:11px;border:1px solid var(--border);border-radius:4px;padding:2px 4px;background:var(--surface);color:var(--text);box-sizing:border-box}' +
+      '.wbs-editor-table select{height:28px;font-size:11px;border:1px solid var(--border);border-radius:4px;background:var(--surface);color:var(--text)}' +
+      '.wbs-editor-table .wbs-task-name{display:flex;flex-direction:column;gap:2px;line-height:1.35;white-space:normal}' +
+      '.wbs-editor-table .wbs-seq{font-size:10px;color:var(--text-3)}' +
+      '.wbs-editor-table .wbs-phase-name{display:flex;align-items:center;gap:8px}' +
+      '.wbs-editor-table .wbs-phase-tag{font-size:9.5px;font-weight:500;color:var(--text-3);background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:1px 7px}' +
+      '.wbs-editor-table .wbs-days{font-variant-numeric:tabular-nums;color:var(--text-2)}' +
+      '.wbs-editor-disabled{opacity:.45}' +
+      '.wbs-delay-card{border:1px solid var(--border);border-radius:8px;background:var(--surface);padding:12px 14px;margin-bottom:12px}' +
+      '.wbs-delay-head{display:flex;align-items:baseline;gap:10px;margin-bottom:8px}' +
+      '.wbs-delay-head b{font-size:12px}' +
+      '.wbs-delay-head span{font-size:10.5px;color:var(--text-3)}' +
+      '.wbs-delay-row{display:flex;align-items:center;gap:10px;padding:4px 0;font-size:11.5px}' +
+      '.wbs-delay-seq{color:var(--orange);font-weight:600;min-width:64px}' +
+      '.wbs-delay-node{flex:1;color:var(--text-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}' +
+      '.wbs-delay-row input{height:28px;border:1px solid var(--border);border-radius:4px;padding:2px 4px;font-size:11px;background:var(--surface);color:var(--text)}' +
+      '.wbs-delay-sub{display:block;font-size:9.5px;color:var(--text-3);margin-top:2px;white-space:nowrap}' +
+      '.wbs-delay-line{display:flex;align-items:center;gap:4px;margin-top:3px}' +
+      '.wbs-delay-line input{width:118px!important}' +
+      '.wbs-delay-tag{font-size:9px;color:var(--orange);font-weight:600;min-width:26px}' +
+      '.wbs-editor-savebar{display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:12px}' +
+      '</style><div class="modal" style="width:min(1240px,98vw)"><div class="modal-head"><b>WBS 进度编辑</b><button class="icon-btn" type="button" data-wbs-editor-close title="关闭">✕</button></div><div class="modal-body" id="wbsEditorBody"></div></div>';
+    document.body.appendChild(mask);
+    wbsEditorEl = mask;
+    document.body.style.overflow = 'hidden';
+    var body = $('#wbsEditorBody');
+    var lastDelayViews = {};
+    function monthOptsHtml() {
+      return [['4', '4 个月'], ['6', '6 个月']].map(function (o) {
+        return '<option value="' + o[0] + '"' + (es.months === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
+      }).join('');
+    }
+    function anchorOptsHtml() {
+      return '<option value="">—</option>' + ['1.4|CDCP 产品概念决策评审', '2.6|项目立项', '3.2|TR3 小试技术评审', '4.2|TR4 中试技术评审', '5.4|ADCP 产品中试转产评审'].map(function (x) {
+        var a = x.split('|');
+        return '<option value="' + a[0] + '"' + (es.anchor === a[0] ? ' selected' : '') + '>' + a[0] + ' ' + a[1] + '</option>';
+      }).join('');
+    }
+    function generate() {
+      if (!(es.months && es.anchor && es.anchorDate)) return;
+      var plan;
+      if (es.anchor === '5.4') {
+        var ad = parse(es.anchorDate);
+        if (!ad) return;
+        if (!isWorkdayDate(ad)) ad = prevWd(ad);
+        plan = iso(ad);
+      } else {
+        plan = planFromAnchor(+es.months, es.anchor, es.anchorDate);
+        if (!plan) plan = es.plan;
+      }
+      if (!plan) return;
+      es.plan = plan;
+      var nw = buildWbsProject(es.name, +es.months, plan);
+      if (!nw) return;
+      nw.phases.forEach(function (ph) { ph.notDo = false; ph.tasks.forEach(function (t) { t.notDo = false; }); wbsDerivePhaseRange(ph); });
+      var at = null;
+      nw.phases.forEach(function (ph) { ph.tasks.forEach(function (t) { if (String(t.seq) === String(es.anchor)) at = t; }); });
+      if (es.anchor === '5.4' && at && at.end) es.anchorDate = at.end;
+      es.phases = nw.phases;
+      syncAnchorFromPhases();
+    }
+    function wbsLastActiveEnd() {
+      if (!es.phases) return null;
+      var last = null;
+      es.phases.forEach(function (ph) {
+        if (ph.notDo) return;
+        ph.tasks.forEach(function (t) { if (!t.notDo && t.end) last = t.end; });
+      });
+      return last;
+    }
+    function syncAnchorFromPhases() {
+      if (!es.phases) return;
+      if (es.anchor) {
+        var at = null;
+        es.phases.forEach(function (ph) { ph.tasks.forEach(function (t) { if (String(t.seq) === String(es.anchor)) at = t; }); });
+        if (at && at.end) es.anchorDate = at.end;
+      }
+      var lastEnd = wbsLastActiveEnd();
+      if (lastEnd) es.plan = lastEnd;
+    }
+    function scheduleDelayForward(tasks, durs, startIso, seq) {
+      var cur = parse(startIso);
+      if (!cur) return;
+      for (var i = 0; i < tasks.length; i++) {
+        var e = addWdForward(cur, durs[i] - 1);
+        tasks[i]._delayEdits = tasks[i]._delayEdits || {};
+        tasks[i]._delayEdits[String(seq)] = { start: iso(cur), end: iso(e) };
+        cur = nextWd(e);
+      }
+    }
+    function cascadePhases(index) {
+      if (!es.phases) return;
+      var ph = es.phases[index];
+      if (!ph || !ph.start || !ph.end) return;
+      var nextStart = ph.start;
+      for (var i = index - 1; i >= 0; i--) {
+        var p = es.phases[i];
+        if (!p.start || !p.end) continue;
+        var dur = Math.max(1, workdaysBetween(parse(p.start), parse(p.end)));
+        var pe = prevWd(parse(nextStart));
+        var ps = addWdBack(pe, dur);
+        p.start = iso(ps); p.end = iso(pe);
+        wbsReflowPhase(p);
+        nextStart = p.start;
+      }
+      var prevEnd = ph.end;
+      for (var j = index + 1; j < es.phases.length; j++) {
+        var q = es.phases[j];
+        if (!q.start || !q.end) continue;
+        var dur2 = Math.max(1, workdaysBetween(parse(q.start), parse(q.end)));
+        var qs = nextWd(parse(prevEnd));
+        var qe = addWdForward(qs, dur2 - 1);
+        q.start = iso(qs); q.end = iso(qe);
+        wbsReflowPhase(q);
+        prevEnd = q.end;
+      }
+    }
+    function normalizeWbsDates() {
+      if (es.anchorDate) {
+        var ad = parse(es.anchorDate);
+        if (ad && !isWorkdayDate(ad)) es.anchorDate = iso(prevWd(ad));
+      }
+      if (!es.phases) return;
+      (es.delayRecords || []).forEach(function (rec) {
+        if (!rec.plan) return;
+        var d = parse(rec.plan);
+        if (d && !isWorkdayDate(d)) rec.plan = iso(prevWd(d));
+      });
+      es.phases.forEach(function (ph) {
+        if (ph.start) { var ps = parse(ph.start); if (ps && !isWorkdayDate(ps)) ph.start = iso(nextWd(ps)); }
+        if (ph.end) { var pe = parse(ph.end); if (pe && !isWorkdayDate(pe)) ph.end = iso(prevWd(pe)); }
+        ph.tasks.forEach(function (t) {
+          if (t.start) { var ts = parse(t.start); if (ts && !isWorkdayDate(ts)) t.start = iso(nextWd(ts)); }
+          if (t.end) { var te = parse(t.end); if (te && !isWorkdayDate(te)) t.end = iso(prevWd(te)); }
+          if (t.start && t.end) {
+            if (parse(t.start) > parse(t.end)) t.end = t.start;
+            t.days = Math.max(1, workdaysBetween(parse(t.start), parse(t.end)));
+            t.month = parse(t.start).getFullYear() + '年' + (parse(t.start).getMonth() + 1) + '月';
+          }
+        });
+        var starts = ph.tasks.map(function (t) { return t.start; }).filter(Boolean).sort();
+        var ends = ph.tasks.map(function (t) { return t.end; }).filter(Boolean).sort();
+        if (starts.length && (!ph.start || starts[0] < ph.start)) ph.start = starts[0];
+        if (ends.length && (!ph.end || ends[ends.length - 1] > ph.end)) ph.end = ends[ends.length - 1];
+      });
+    }
+    function render() {
+      normalizeWbsDates();
+      var modalEl = body.closest('.modal');
+      var prevModalTop = modalEl ? modalEl.scrollTop : 0;
+      var prevWrap = body.querySelector('.wbs-editor-wrap');
+      var prevWrapTop = prevWrap ? prevWrap.scrollTop : 0;
+      var prevWrapLeft = prevWrap ? prevWrap.scrollLeft : 0;
+      var html = '<div class="wbs-editor-top">';
+      html += '<label>WBS 项目周期<select data-wbsf="months">' + monthOptsHtml() + '</select></label>';
+      html += '<label>WBS 锚点任务<select data-wbsf="anchor">' + anchorOptsHtml() + '</select></label>';
+      html += '<label>锚点完成日期<input type="date" data-wbsf="anchorDate" value="' + esc(es.anchorDate) + '"></label>';
+      html += '</div>';
+      html += '<div class="wbs-editor-hint">填写周期 / 锚点 / 锚点日期后自动生成进度表。阶段与任务计划时间可直接编辑，任务时间需在阶段范围内；不开展的任务或阶段会置灰。</div>';
+      var delayViews = {};
+      if (es.phases) {
+        var draftTasks = [];
+        es.phases.forEach(function (ph) { ph.tasks.forEach(function (t) { draftTasks.push(Object.assign({}, t, { phase: ph.name })); }); });
+        delayViews = buildDelayViews(draftTasks, es.delayRecords);
+      }
+      lastDelayViews = delayViews;
+      if (es.delayRecords && es.delayRecords.length) {
+        html += '<div class="wbs-delay-card"><div class="wbs-delay-head"><b>延期计划</b><span>可编辑延期记录；表格内也可编辑任务/阶段的延期计划开始与结束时间</span></div>';
+        es.delayRecords.forEach(function (rec) {
+          html += '<div class="wbs-delay-row"><span class="wbs-delay-seq">' + esc(rec.seq) + '次延期</span><span class="wbs-delay-node">' + esc(rec.nodeName || rec.node || '—') + '</span><input type="date" data-wbsf="delay-plan" data-dseq="' + esc(rec.seq) + '" value="' + esc(rec.plan || '') + '"></div>';
+        });
+        html += '</div>';
+      }
+      if (!es.phases) {
+        html += '<div class="empty" style="padding:34px 0">填写上面三个维度后自动生成 WBS 进度表</div>';
+      } else {
+        html += '<div class="wbs-editor-wrap"><table class="wbs-editor-table"><thead><tr><th style="width:40%">阶段 / 任务</th><th>计划开始</th><th>计划结束</th><th>工时</th><th>开展</th></tr></thead><tbody>';
+        es.phases.forEach(function (ph, pi) {
+          ph = wbsDerivePhaseRange(ph);
+          var phDis = !!ph.notDo;
+          var seqMaps = ph.tasks.map(function (t) {
+            var m = {};
+            (delayViews[t.taskKey] || []).forEach(function (v) { m[String(v.seq)] = v; });
+            return m;
+          });
+          var commonSeqs = null;
+          seqMaps.forEach(function (m) {
+            var keys = Object.keys(m);
+            commonSeqs = commonSeqs === null ? keys : commonSeqs.filter(function (k) { return keys.indexOf(k) >= 0; });
+          });
+          if (!ph.tasks.length) commonSeqs = [];
+          var phaseDelays = (commonSeqs || []).map(function (seq) {
+            var ss = [], ee = [];
+            seqMaps.forEach(function (m) { var v = m[seq]; if (v) { ss.push(v.start); ee.push(v.end); } });
+            ss.sort(); ee.sort();
+            return { seq: seq, start: ss[0], end: ee[ee.length - 1] };
+          });
+          var phaseStartLines = phaseDelays.map(function (d) {
+            return '<span class="wbs-delay-line"><span class="wbs-delay-tag">' + esc(d.seq) + '次</span><input type="date" data-wbsf="phase-delay-start" data-pi="' + pi + '" data-seq="' + esc(d.seq) + '" value="' + esc(d.start || '') + '"' + (phDis ? ' disabled' : '') + '></span>';
+          }).join('');
+          var phaseEndLines = phaseDelays.map(function (d) {
+            return '<span class="wbs-delay-line"><span class="wbs-delay-tag">' + esc(d.seq) + '次</span><input type="date" data-wbsf="phase-delay-end" data-pi="' + pi + '" data-seq="' + esc(d.seq) + '" value="' + esc(d.end || '') + '"' + (phDis ? ' disabled' : '') + '></span>';
+          }).join('');
+          html += '<tr class="wbs-phase-row' + (phDis ? ' wbs-editor-disabled' : '') + '"><td><span class="wbs-phase-name">' + esc(ph.name) + '<span class="wbs-phase-tag">阶段</span></span></td>' +
+            '<td><input type="date" data-wbsf="phase-start" data-pi="' + pi + '" value="' + esc(ph.start || '') + '"' + (phDis ? ' disabled' : '') + '>' + phaseStartLines + '</td>' +
+            '<td><input type="date" data-wbsf="phase-end" data-pi="' + pi + '" value="' + esc(ph.end || '') + '"' + (phDis ? ' disabled' : '') + '>' + phaseEndLines + '</td>' +
+            '<td class="wbs-days">—</td>' +
+            '<td><select data-wbsf="phase-notdo" data-pi="' + pi + '"><option value="0"' + (phDis ? '' : ' selected') + '>开展</option><option value="1"' + (phDis ? ' selected' : '') + '>不开展</option></select></td></tr>';
+          ph.tasks.forEach(function (t, ti) {
+            var dis = phDis || !!t.notDo;
+            var dvs = delayViews[t.taskKey] || [];
+            var startLines = dvs.map(function (v) {
+              return '<span class="wbs-delay-line"><span class="wbs-delay-tag">' + esc(v.seq) + '次</span><input type="date" data-wbsf="task-delay-start" data-pi="' + pi + '" data-ti="' + ti + '" data-seq="' + esc(v.seq) + '" value="' + esc(v.start || '') + '"' + (dis ? ' disabled' : '') + '></span>';
+            }).join('');
+            var endLines = dvs.map(function (v) {
+              return '<span class="wbs-delay-line"><span class="wbs-delay-tag">' + esc(v.seq) + '次</span><input type="date" data-wbsf="task-delay-end" data-pi="' + pi + '" data-ti="' + ti + '" data-seq="' + esc(v.seq) + '" value="' + esc(v.end || '') + '"' + (dis ? ' disabled' : '') + '></span>';
+            }).join('');
+            html += '<tr class="wbs-task-row' + (dis ? ' wbs-editor-disabled' : '') + '"><td><span class="wbs-task-name"><span class="wbs-seq">' + esc(t.seq) + '</span>' + esc(t.name) + '</span></td>' +
+              '<td><input type="date" data-wbsf="task-start" data-pi="' + pi + '" data-ti="' + ti + '" value="' + esc(t.start || '') + '"' + (dis ? ' disabled' : '') + '>' + startLines + '</td>' +
+              '<td><input type="date" data-wbsf="task-end" data-pi="' + pi + '" data-ti="' + ti + '" value="' + esc(t.end || '') + '"' + (dis ? ' disabled' : '') + '>' + endLines + '</td>' +
+              '<td class="wbs-days">' + (t.days || 0) + ' 天' + dvs.map(function (v) { return '<span class="wbs-delay-sub">' + esc(v.seq) + '次延期：' + v.days + ' 天</span>'; }).join('') + '</td>' +
+              '<td><select data-wbsf="task-notdo" data-pi="' + pi + '" data-ti="' + ti + '"' + (phDis ? ' disabled' : '') + '><option value="0"' + (t.notDo ? '' : ' selected') + '>开展</option><option value="1"' + (t.notDo ? ' selected' : '') + '>不开展</option></select></td></tr>';
+          });
+        });
+        html += '</tbody></table></div>';
+      }
+      html += '<div class="wbs-editor-savebar"><span style="margin-right:auto;font-size:11px;color:var(--text-3)">保存后返回项目编辑弹窗，再点击“保存”写入 WBS 进度板块。</span><button type="button" class="btn primary" data-wbs-editor-save>保存进度</button></div>';
+      body.innerHTML = html;
+      if (modalEl) modalEl.scrollTop = prevModalTop;
+      var newWrap = body.querySelector('.wbs-editor-wrap');
+      if (newWrap) { newWrap.scrollTop = prevWrapTop; newWrap.scrollLeft = prevWrapLeft; }
+    }
+    body.addEventListener('change', function (ev) {
+      var el = ev.target.closest('[data-wbsf]');
+      if (!el) return;
+      var kind = el.getAttribute('data-wbsf');
+      if (kind === 'months') { es.months = el.value; generate(); render(); return; }
+      if (kind === 'anchor') { es.anchor = el.value; generate(); render(); return; }
+      if (kind === 'anchorDate') { es.anchorDate = el.value; generate(); render(); return; }
+      if (kind === 'delay-plan') {
+        var dseq = +el.getAttribute('data-dseq');
+        var rec = es.delayRecords.filter(function (r) { return +r.seq === dseq; })[0];
+        if (rec) {
+          var rp = el.value ? parse(el.value) : null;
+          if (rp && !isWorkdayDate(rp)) { rp = prevWd(rp); el.value = iso(rp); toast('延期计划完成时间已自动调整到工作日'); }
+          rec.plan = el.value || '';
+          if (es.phases) es.phases.forEach(function (p) { p.tasks.forEach(function (t) { delete t._delayEdits; delete t._delayStart; delete t._delayEnd; }); });
+          render();
+        }
+        return;
+      }
+      var pi = +el.getAttribute('data-pi');
+      var ph = es.phases && es.phases[pi];
+      if (!ph) return;
+      if (kind === 'task-delay-start' || kind === 'task-delay-end') {
+        var dti = +el.getAttribute('data-ti');
+        var dt = ph.tasks[dti];
+        if (!dt) return;
+        var dseq2 = String(el.getAttribute('data-seq'));
+        var dviews = lastDelayViews[dt.taskKey] || [];
+        var dv = null;
+        dviews.forEach(function (v) { if (String(v.seq) === dseq2) dv = v; });
+        if (!dv) return;
+        var ds = kind === 'task-delay-start' ? el.value : dv.start;
+        var de = kind === 'task-delay-end' ? el.value : dv.end;
+        if (!ds || !de) { render(); return; }
+        var dsp = parse(ds), dep = parse(de), taskDelayAdjusted = false;
+        if (!isWorkdayDate(dsp)) { dsp = nextWd(dsp); ds = iso(dsp); taskDelayAdjusted = true; }
+        if (!isWorkdayDate(dep)) { dep = prevWd(dep); de = iso(dep); taskDelayAdjusted = true; }
+        if (dsp > dep) { toast('延期计划开始时间不能晚于结束时间'); render(); return; }
+        dt._delayEdits = dt._delayEdits || {};
+        dt._delayEdits[dseq2] = { start: ds, end: de };
+        if (taskDelayAdjusted) toast('延期计划时间已自动调整到工作日');
+        render(); return;
+      }
+      if (kind === 'phase-delay-start' || kind === 'phase-delay-end') {
+        var pseq = String(el.getAttribute('data-seq'));
+        var pEntries = [];
+        ph.tasks.forEach(function (t) {
+          var a = lastDelayViews[t.taskKey] || [];
+          var v = null;
+          a.forEach(function (x) { if (String(x.seq) === pseq) v = x; });
+          if (v) pEntries.push({ t: t, v: v });
+        });
+        if (!pEntries.length) return;
+        var pStart = null, pEnd = null;
+        pEntries.forEach(function (x) { if (!pStart || x.v.start < pStart) pStart = x.v.start; if (!pEnd || x.v.end > pEnd) pEnd = x.v.end; });
+        var ps = kind === 'phase-delay-start' ? el.value : pStart;
+        var pe = kind === 'phase-delay-end' ? el.value : pEnd;
+        if (!ps || !pe) { render(); return; }
+        var psp = parse(ps), pep = parse(pe), phaseDelayAdjusted = false;
+        if (!isWorkdayDate(psp)) { psp = nextWd(psp); ps = iso(psp); phaseDelayAdjusted = true; }
+        if (!isWorkdayDate(pep)) { pep = prevWd(pep); pe = iso(pep); phaseDelayAdjusted = true; }
+        if (psp > pep) { toast('阶段延期计划开始时间不能晚于结束时间'); render(); return; }
+        var ptasks = pEntries.map(function (x) { return x.t; });
+        var pdurs = pEntries.map(function (x) { return Math.max(1, x.v.days || 1); });
+        var pcap = Math.max(ptasks.length, workdaysBetween(psp, pep));
+        scheduleDelayForward(ptasks, wbsFitDurs(pdurs, pcap, wbsProtectedMap(pdurs)), ps, pseq);
+        if (phaseDelayAdjusted) toast('阶段延期计划时间已自动调整到工作日');
+        render(); return;
+      }
+      if (kind === 'phase-notdo') {
+        var toOff = el.value === '1';
+        if (toOff && !ph.notDo) ph._prevTaskNotDo = ph.tasks.map(function (t) { return !!t.notDo; });
+        if (!toOff && ph._prevTaskNotDo) ph.tasks.forEach(function (t, i) { t.notDo = !!ph._prevTaskNotDo[i]; });
+        ph.notDo = toOff;
+        if (!ph.notDo) wbsReflowPhase(ph);
+        syncAnchorFromPhases();
+        render(); return;
+      }
+      if (kind === 'task-notdo') {
+        var ti0 = +el.getAttribute('data-ti');
+        var t0 = ph.tasks[ti0];
+        if (!t0) return;
+        t0.notDo = el.value === '1';
+        wbsReflowPhase(ph);
+        syncAnchorFromPhases();
+        render(); return;
+      }
+      if (kind === 'phase-start' || kind === 'phase-end') {
+        var sv = kind === 'phase-start' ? el.value : ph.start;
+        var evv = kind === 'phase-end' ? el.value : ph.end;
+        if (!sv || !evv) { render(); return; }
+        var ps = parse(sv), pe = parse(evv), phaseAdjusted = false;
+        if (!isWorkdayDate(ps)) { ps = nextWd(ps); sv = iso(ps); phaseAdjusted = true; }
+        if (!isWorkdayDate(pe)) { pe = prevWd(pe); evv = iso(pe); phaseAdjusted = true; }
+        if (ps > pe) { toast('阶段开始时间不能晚于结束时间'); render(); return; }
+        var activeN = ph.tasks.filter(function (t) { return !t.notDo; }).length;
+        if (activeN && workdaysBetween(ps, pe) < activeN) { toast('阶段计划时间过短，无法容纳该阶段的任务'); render(); return; }
+        ph.start = sv; ph.end = evv;
+        wbsReflowPhase(ph);
+        cascadePhases(pi);
+        syncAnchorFromPhases();
+        if (phaseAdjusted) toast('计划时间已自动调整到工作日');
+        render(); return;
+      }
+      if (kind === 'task-start' || kind === 'task-end') {
+        var ti = +el.getAttribute('data-ti');
+        var t = ph.tasks[ti];
+        if (!t) return;
+        var ns = kind === 'task-start' ? el.value : t.start;
+        var ne = kind === 'task-end' ? el.value : t.end;
+        if (!ns || !ne) { render(); return; }
+        var nsp = parse(ns), nep = parse(ne), taskAdjusted = false;
+        if (!isWorkdayDate(nsp)) { nsp = nextWd(nsp); ns = iso(nsp); taskAdjusted = true; }
+        if (!isWorkdayDate(nep)) { nep = prevWd(nep); ne = iso(nep); taskAdjusted = true; }
+        if (nsp > nep) { toast('任务开始时间不能晚于结束时间'); render(); return; }
+        if (nsp < parse(ph.start) || nep > parse(ph.end)) { toast('任务计划时间需在阶段计划时间范围内'); render(); return; }
+        var active = ph.tasks.filter(function (x) { return !x.notDo; });
+        var pos = active.indexOf(t);
+        var before = active.slice(0, pos), after = active.slice(pos + 1);
+        if (before.length && workdaysBetween(parse(ph.start), prevWd(nsp)) < before.length) { toast('调整后阶段前部时间不足'); render(); return; }
+        if (after.length && workdaysBetween(nextWd(nep), parse(ph.end)) < after.length) { toast('调整后阶段后部时间不足'); render(); return; }
+        t.start = ns; t.end = ne; t.days = Math.max(1, workdaysBetween(nsp, nep));
+        wbsReflowAround(ph, ti);
+        syncAnchorFromPhases();
+        if (taskAdjusted) toast('计划时间已自动调整到工作日');
+        render(); return;
+      }
+    });
+    body.addEventListener('click', function (ev) {
+      if (ev.target.closest('[data-wbs-editor-save]')) {
+        if (!es.phases) { toast('请先填写三个维度生成 WBS 进度表'); return; }
+        es.phases.forEach(wbsDerivePhaseRange);
+        syncAnchorFromPhases();
+        var out = cloneObj(es.phases);
+        out.forEach(function (ph) { if (ph.notDo) ph.tasks.forEach(function (t) { t.notDo = true; }); });
+        ctx.onSave({ months: es.months, anchor: es.anchor, anchorDate: es.anchorDate, plan: es.plan, phases: out, delayRecords: cloneObj(es.delayRecords) });
+        closeWbsEditor();
+      }
+    });
+    mask.addEventListener('click', function (ev) {
+      if (ev.target === mask || (ev.target.closest && ev.target.closest('[data-wbs-editor-close]'))) closeWbsEditor();
+    });
+    if (!es.phases) generate();
+    render();
+  }
+
   function openProjectForm(mode, id) {
+    WBS_FORM_DRAFT = null;
     var isEdit = mode !== 'pool-add';
     var src = null;
     if (mode === 'pool-edit') src = D.pool.filter(function (x) { return x.id === id; })[0];
     else if (mode === 'key-edit') src = D.keyProjects.filter(function (x) { return x.id === id; })[0];
     var w = src ? findWbsAny(src.name) : null;
-    var months = isEdit ? (src && isShortType(src.type) ? (w && w.phases.length >= 5 ? '4' : '3') : '6') : '';
-    var anchorVal = '';
-    var anchorDateVal = '';
-    var genOn = !!(w || (src && src.isKey));
+    var wMonths = wbsTemplateMonths(w);
+    var months = '6';
+    if (isEdit) months = wMonths === '4' ? '4' : '6';
+    if (!isEdit && src && isShortType(src.type)) months = '4';
+    var anchorVal = '5.4';
+    var anchorDateVal = src && src.plan ? src.plan : '';
+    var genOn = !!w;
     var keyOn = !!(src && (src.isKey || mode === 'key-edit'));
     var typeOpts = PROJECT_TYPES.map(function (t) { return '<option value="' + esc(t) + '"' + (src && src.type === t ? ' selected' : '') + '>' + esc(t) + '</option>'; }).join('');
     var priOpts = ['', 'P0', 'P1', 'P2'].map(function (p) { return '<option value="' + p + '"' + (src && (src.priority || '') === p ? ' selected' : '') + '>' + (p || '无') + '</option>'; }).join('');
     var curStatus = src && src.status ? src.status : '未开展';
-    var editableStatus = ['正常', '暂停', '取消', '未开展'];
+    var editableStatus = ['正常', '延期风险', '延期', '暂停', '取消', '未开展'];
     var statusOpts = editableStatus.map(function (s) { return '<option value="' + s + '"' + (curStatus === s ? ' selected' : '') + '>' + s + '</option>'; }).join('');
     if (editableStatus.indexOf(curStatus) < 0) statusOpts = '<option value="" selected disabled>—</option>' + statusOpts;
     function switchHtml(name, label, on) {
@@ -2695,19 +4690,23 @@ function outOrderedBalls(arr, prog) {
     h += '<label>项目成员<input name="owner" value="' + esc(src ? src.owner || '' : '') + '"></label>';
     h += '<label>计划完成时间（中试转产）<input type="date" name="plan" value="' + esc(src && src.plan ? src.plan : '') + '"></label>';
     h += '<label>优先级<select name="priority">' + priOpts + '</select></label>';
+    h += delayEditButton(src);
     h += '<div class="form-section full">设置</div>';
-    h += '<label>WBS 项目周期<select name="months"><option value="">请选择</option><option value="3"' + (months === '3' ? ' selected' : '') + '>3 个月（原料替代 / 性能优化）</option><option value="4"' + (months === '4' ? ' selected' : '') + '>4 个月</option><option value="6"' + (months === '6' ? ' selected' : '') + '>6 个月</option></select></label>';
-    h += '<label>WBS 锚点任务（可选）<select name="anchor"><option value="">—</option>' + ['1.4|CDCP 产品概念决策评审', '2.6|项目立项', '3.2|TR3 小试技术评审', '4.2|TR4 中试技术评审', '5.4|ADCP 产品中试转产评审'].map(function (x) { var a = x.split('|'); return '<option value="' + a[0] + '"' + (anchorVal === a[0] ? ' selected' : '') + '>' + a[0] + ' ' + a[1] + '</option>'; }).join('') + '</select></label>';
-    h += '<label>锚点完成日期（可选）<input type="date" name="anchorDate" value="' + esc(anchorDateVal) + '"></label>';
+    h += '<input type="hidden" name="months" value="' + esc(months) + '">';
+    h += '<input type="hidden" name="anchor" value="' + esc(anchorVal) + '">';
+    h += '<input type="hidden" name="anchorDate" value="' + esc(anchorDateVal) + '">';
     h += switchHtml('isKey', '年度重点项目', keyOn);
     h += switchHtml('genWbs', 'WBS 任务清单生成', genOn);
     h += '<label class="full">备注<textarea name="note" rows="2">' + esc(src ? src.note || '' : '') + '</textarea></label>';
-    h += '<div class="form-help">项目名称必填，其余选填。年度重点项目与 WBS 任务清单均需点击“保存”后生效；WBS 需填写计划完成时间、WBS 周期、锚点任务与锚点日期后才能开启。</div>';
+    h += '<div class="form-help">项目名称必填，其余选填。点击“WBS 任务清单生成”为“是”会进入 WBS 进度编辑弹窗：先填写周期 / 锚点 / 锚点日期生成进度表，可调整阶段与任务计划时间，保存后返回本弹窗再点击“保存”即可写入 WBS 进度板块。</div>';
     h += '<div class="form-actions"><button type="button" class="btn imp-open-btn" data-imp-open><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 3.5h4l1.4 1.6H14.5v8H1.5z"/></svg>批量导入</button><button type="button" class="btn" data-modal-close>取消</button><button type="submit" class="btn primary">保存</button></div>';
     h += '</form>';
     openModal(mode === 'pool-add' ? '新增项目' : (mode === 'key-edit' ? '编辑重点项目' : '编辑项目'), h);
     var form = $('#projForm');
-    var planEl = form.elements['plan'], anchorEl = form.elements['anchor'], anchorDateEl = form.elements['anchorDate'], typeEl = form.elements['type'], monthsEl = form.elements['months'];
+    var delayBtn = form.querySelector('[data-delay-open]');
+    if (delayBtn) delayBtn.addEventListener('click', function () { openDelayModal(src, mode === 'key-edit' ? 'key' : 'pool'); });
+    var hiddenMonths = form.elements['months'], hiddenAnchor = form.elements['anchor'], hiddenAnchorDate = form.elements['anchorDate'];
+    var planEl = form.elements['plan'], typeEl = form.elements['type'];
     var isKeyEl = form.elements['isKey'], genWbsEl = form.elements['genWbs'];
     var swKey = form.querySelector('[data-switch="isKey"]'), swGen = form.querySelector('[data-switch="genWbs"]');
     function setSwitch(name, on) {
@@ -2717,42 +4716,36 @@ function outOrderedBalls(arr, prog) {
       sw.classList.toggle('on', !!on);
       sw.setAttribute('aria-checked', on ? 'true' : 'false');
     }
-    function canGen() { return !!(monthsEl.value && anchorEl.value && anchorDateEl.value); }
-    function refreshGen() { if (genWbsEl.checked && !canGen()) setSwitch('genWbs', false); }
-    var syncAnchor = function () {
-      if (planEl.value) {
-        anchorDateEl.value = planEl.value;
-        anchorEl.value = (isShortType(typeEl.value) && monthsEl.value === '3') ? '4.2' : '5.4';
-      } else {
-        anchorDateEl.value = '';
-        anchorEl.value = '';
-      }
-      refreshGen();
-    };
-    planEl.addEventListener('input', syncAnchor);
-    planEl.addEventListener('change', syncAnchor);
-    var opt3 = monthsEl.querySelector('option[value="3"]'), opt4 = monthsEl.querySelector('option[value="4"]'), opt6 = monthsEl.querySelector('option[value="6"]');
-    var syncMonths = function () {
-      var short = isShortType(typeEl.value);
-      opt3.disabled = !short;
-      opt4.disabled = false;
-      opt6.disabled = short;
-      if (short && (monthsEl.value === '6' || !monthsEl.value)) monthsEl.value = '3';
-      else if (!short && monthsEl.value === '3') monthsEl.value = isEdit ? '6' : '';
-      syncAnchor();
-    };
-    typeEl.addEventListener('change', syncMonths);
-    monthsEl.addEventListener('change', syncAnchor);
-    function onYes(name) {
-      if (name === 'isKey') {
-        setSwitch('isKey', true);
-        if (canGen()) setSwitch('genWbs', true);
-      } else {
-        if (!canGen()) { toast('请先填写 WBS 项目周期、锚点任务与锚点完成日期'); setSwitch('genWbs', false); return; }
-        setSwitch('genWbs', true);
-      }
+    function openWbsEditorForForm() {
+      var name = form.elements['name'].value.trim();
+      if (!name) { toast('请先填写项目名称'); return; }
+      var type = form.elements['type'].value;
+      var plan = form.elements['plan'].value || '';
+      var m = (hiddenMonths.value === '4' || hiddenMonths.value === '6') ? hiddenMonths.value : (isShortType(type) ? '4' : '6');
+      var a = hiddenAnchor.value || '5.4';
+      var ad = hiddenAnchorDate.value || plan;
+      var exist = findWbsExactOrAlias(name);
+      openWbsEditor({
+        name: name, type: type, plan: plan, months: m, anchor: a, anchorDate: ad,
+        phases: exist ? cloneObj(exist.phases) : null,
+        delayRecords: cloneObj(delayRecordsOf(src || { name: name })),
+        onSave: function (res) {
+          hiddenMonths.value = res.months; hiddenAnchor.value = res.anchor; hiddenAnchorDate.value = res.anchorDate;
+          if (res.plan) form.elements['plan'].value = res.plan;
+          WBS_FORM_DRAFT = { name: name, phases: res.phases, delayRecords: cloneObj(res.delayRecords || []) };
+          setSwitch('genWbs', true);
+          toast('WBS 进度已暂存，请返回并点击保存');
+        }
+      });
     }
-    function onNo(name) { setSwitch(name, false); }
+    function onYes(name) {
+      if (name === 'isKey') { setSwitch('isKey', true); return; }
+      openWbsEditorForForm();
+    }
+    function onNo(name) {
+      setSwitch(name, false);
+      if (name === 'genWbs') WBS_FORM_DRAFT = null;
+    }
     function bindSwitch(name) {
       var sw = name === 'isKey' ? swKey : swGen;
       sw.querySelector('.sw-opt.yes').addEventListener('click', function (e) { e.stopPropagation(); onYes(name); });
@@ -2766,10 +4759,8 @@ function outOrderedBalls(arr, prog) {
     bindSwitch('isKey'); bindSwitch('genWbs');
     var impBtn = form.querySelector('[data-imp-open]');
     if (impBtn) impBtn.addEventListener('click', function () { openImportPicker(); });
-    syncMonths();
     setSwitch('isKey', keyOn);
     setSwitch('genWbs', genOn);
-    if (genWbsEl.checked && !canGen()) setSwitch('genWbs', false);
     form.addEventListener('submit', function (ev) {
       ev.preventDefault();
       var el = form.elements;
@@ -2777,22 +4768,159 @@ function outOrderedBalls(arr, prog) {
         name: el['name'].value.trim(), type: el['type'].value, status: el['status'].value, owner: el['owner'].value.trim(),
         plan: el['plan'].value || '', priority: el['priority'].value, months: el['months'].value,
         anchor: el['anchor'].value, anchorDate: el['anchorDate'].value || '', isKey: el['isKey'].checked,
-        genWbs: el['genWbs'].checked, note: el['note'].value.trim()
+        genWbs: el['genWbs'].checked, wbsPhases: WBS_FORM_DRAFT ? cloneObj(WBS_FORM_DRAFT.phases) : null,
+        wbsDelayRecords: WBS_FORM_DRAFT ? cloneObj(WBS_FORM_DRAFT.delayRecords || []) : null,
+        note: el['note'].value.trim()
       };
       if (!data.name) { toast('请输入项目名称'); return; }
-      if (isShortType(data.type) && (data.months === '6' || !data.months)) data.months = '3';
-      if (!isShortType(data.type) && data.months === '3') data.months = '6';
+      if (data.months !== '4' && data.months !== '6') data.months = isShortType(data.type) ? '4' : '6';
       if (!data.plan && data.anchorDate && data.months) data.plan = planFromAnchor(+data.months, data.anchor, data.anchorDate) || '';
       if (data.plan && !/^\d{4}-\d{2}-\d{2}$/.test(data.plan)) { toast('计划完成时间格式应为 YYYY-MM-DD'); return; }
       saveProjectForm(mode, id, data);
     });
   }
 
-  function poolAddRowHtml() {
+  function openDelayModal(project, kind) {
+    if (!project) return;
+    refreshToday();
+    closeDelayModal();
+    var records = cloneObj(delayRecordsOf(project));
+    records.sort(function (a, b) { return (+a.seq || 0) - (+b.seq || 0); });
+    records.forEach(function (r, i) { r.seq = i + 1; });
+    var hadRecords = records.length > 0;
+    if (!records.length) records.push({ seq: 1, node: '', nodeName: '', plan: '' });
+    var last = records[records.length - 1];
+    if (hadRecords && project.done !== '已完成') {
+      var maxSeq = records.reduce(function (m, r) { return Math.max(m, +r.seq || 0); }, 0);
+      records.push({ seq: maxSeq + 1, node: last.node || '', nodeName: last.nodeName || '', plan: '' });
+    }
+    var w = findWbs(project.name);
+    var tasks = w ? flattenWbs(w) : [];
+    var nodeSelect = tasks.length
+      ? '<select id="delayNode">' + tasks.map(function (t) { return '<option value="' + esc(t.seq) + '" data-name="' + esc(t.name) + '">' + esc(t.seq) + ' ' + esc(t.name) + '</option>'; }).join('') + '</select>'
+      : '<input id="delayNodeText" placeholder="请输入延期节点">';
+    var h = '<div class="delay-mask" id="delayMask"><div class="modal delay-modal" role="dialog" aria-modal="true">';
+    h += '<div class="modal-head"><b>延期管理 · ' + esc(project.name) + '</b><button class="icon-btn" type="button" id="delayClose" title="关闭">✕</button></div>';
+    h += '<div class="modal-body">';
+    h += '<div class="delay-grid">';
+    h += '<label>序号<input id="delaySeq" readonly></label>';
+    h += '<label>延期次数<input id="delayCount" type="number" min="1" max="99" step="1" value="1" title="1 代表第 1 次延期"></label>';
+    h += '<label>延期节点' + nodeSelect + '</label>';
+    h += '<label>延期计划完成时间<input type="date" id="delayPlan"></label>';
+    h += '</div>';
+    h += '<div class="delay-history" id="delayHistory"></div>';
+    h += '<div class="form-actions delay-actions"><button type="button" class="btn danger-solid delay-reset" id="delayReset">一键重置</button><button type="button" class="btn" id="delayCancel">取消</button><button type="button" class="btn primary" id="delaySave">保存</button></div>';
+    h += '</div></div></div>';
+    document.body.insertAdjacentHTML('beforeend', h);
+    var mask = $('#delayMask');
+    var countInput = $('#delayCount'), seqInput = $('#delaySeq'), planInput = $('#delayPlan');
+    var nodeSel = $('#delayNode'), nodeText = $('#delayNodeText');
+    var currentSeq = 1;
+    function findRec(seq) { return records.filter(function (r) { return +r.seq === +seq; })[0]; }
+    function renderHistory() {
+      $('#delayHistory').innerHTML = '<b>延期记录</b>' + records.filter(function (r) { return r.plan; }).map(function (r) {
+        return '<span class="delay-history-item">' + esc(r.seq) + '次 · ' + esc(r.nodeName || r.node || '—') + ' · ' + fmt(r.plan) + '<button type="button" class="delay-record-del" data-delseq="' + esc(r.seq) + '" title="删除该次延期">×</button></span>';
+      }).join('');
+    }
+    function loadSeq(seq) {
+      var rec = findRec(seq);
+      if (!rec) {
+        var lastRec = records[records.length - 1] || {};
+        rec = { seq: seq, node: lastRec.node || '', nodeName: lastRec.nodeName || '', plan: '' };
+        records.push(rec);
+        records.sort(function (a, b) { return (+a.seq || 0) - (+b.seq || 0); });
+      }
+      currentSeq = rec.seq;
+      seqInput.value = rec.seq;
+      countInput.value = rec.seq;
+      if (nodeSel) {
+        var found = false;
+        for (var i = 0; i < nodeSel.options.length; i++) {
+          if (nodeSel.options[i].value === String(rec.node || '')) { nodeSel.selectedIndex = i; found = true; break; }
+        }
+        if (!found && rec.node) { nodeSel.insertAdjacentHTML('afterbegin', '<option value="' + esc(rec.node) + '" data-name="' + esc(rec.nodeName || '') + '">' + esc(rec.node) + ' ' + esc(rec.nodeName || '') + '</option>'); nodeSel.value = String(rec.node); }
+      } else if (nodeText) nodeText.value = rec.nodeName || rec.node || '';
+      planInput.value = rec.plan || '';
+      renderHistory();
+    }
+    loadSeq(records[records.length - 1].seq);
+    countInput.addEventListener('change', function () {
+      var seq = Math.max(1, Math.min(99, Math.floor(+this.value || 1)));
+      loadSeq(seq);
+    });
+    function persist(recs) {
+      APP.delayRecords = APP.delayRecords || {};
+      APP.delayRecords[project.name] = cloneObj(recs);
+      D.pool.forEach(function (p) { if (p.name === project.name) p.delayRecords = cloneObj(recs); });
+      D.keyProjects.forEach(function (k) { if (k.name === project.name) k.delayRecords = cloneObj(recs); });
+      project.delayRecords = cloneObj(recs);
+      appSave();
+      render();
+    }
+    mask.addEventListener('click', function (ev) { if (ev.target === mask) closeDelayModal(); });
+    $('#delayClose').addEventListener('click', closeDelayModal);
+    $('#delayCancel').addEventListener('click', closeDelayModal);
+    $('#delayHistory').addEventListener('click', function (ev) {
+      var b = ev.target.closest('[data-delseq]');
+      if (!b) return;
+      var dseq = +b.getAttribute('data-delseq');
+      if (!confirm('确定删除第 ' + dseq + ' 次延期记录？')) return;
+      var saved = records.filter(function (r) { return r.plan && +r.seq !== dseq; });
+      saved.sort(function (a, b) { return (+a.seq || 0) - (+b.seq || 0); });
+      saved.forEach(function (r, i) { r.seq = i + 1; });
+      records = saved;
+      persist(records);
+      if (!records.length) { closeDelayModal(); toast('已删除延期记录'); return; }
+      loadSeq(records[records.length - 1].seq);
+      toast('已删除延期记录');
+    });
+    $('#delayReset').addEventListener('click', function () {
+      if (!confirm('确定清空该项目的全部延期记录？')) return;
+      records = [];
+      persist(records);
+      closeDelayModal();
+      toast('已清空延期记录');
+    });
+    $('#delaySave').addEventListener('click', function () {
+      var rec = findRec(currentSeq);
+      if (!rec) return;
+      var date = planInput.value;
+      if (!date) { planInput.focus(); toast('请选择延期计划完成时间'); return; }
+      if (!isWorkdayDate(parse(date))) { planInput.focus(); toast('延期计划完成时间需选择工作日'); return; }
+      var nodeVal = nodeSel ? nodeSel.value : (nodeText ? nodeText.value.trim() : '');
+      var nodeName = nodeSel ? nodeSel.options[nodeSel.selectedIndex].getAttribute('data-name') : nodeVal;
+      rec.node = nodeVal;
+      rec.nodeName = nodeName;
+      rec.plan = date;
+      records = records.filter(function (r) { return r.plan || +r.seq === +rec.seq; });
+      records.sort(function (a, b) { return (+a.seq || 0) - (+b.seq || 0); });
+      persist(records);
+      closeDelayModal();
+      toast('延期信息已保存');
+    });
+  }
+  function closeDelayModal() {
+    var m = document.getElementById('delayMask');
+    if (m) m.parentNode.removeChild(m);
+  }
+  function clearDelayRecords(name) {
+    if (!name) return;
+    if (!confirm('确定删除“' + name + '”的全部延期记录？')) return;
+    APP.delayRecords = APP.delayRecords || {};
+    APP.delayRecords[name] = [];
+    D.pool.forEach(function (p) { if (p.name === name) p.delayRecords = []; });
+    D.keyProjects.forEach(function (k) { if (k.name === name) k.delayRecords = []; });
+    appSave();
+    closeDrawer();
+    render();
+    toast('已删除延期记录');
+  }
+
+function poolAddRowHtml() {
     var typeOpts = PROJECT_TYPES.map(function (t) { return '<option value="' + esc(t) + '">' + esc(t) + '</option>'; }).join('');
     var statusOpts = ['未开展', '正常', '暂停'].map(function (t) { return '<option value="' + t + '">' + t + '</option>'; }).join('');
     var priOpts = ['', 'P0', 'P1', 'P2'].map(function (t) { return '<option value="' + t + '">' + (t || '无') + '</option>'; }).join('');
-    var monthOpts = '<option value="">请选择</option>' + ['3', '4', '6'].map(function (n) { return '<option value="' + n + '">' + n + ' 个月</option>'; }).join('');
+    var monthOpts = '<option value="">请选择</option>' + ['4', '6'].map(function (n) { return '<option value="' + n + '">' + n + ' 个月</option>'; }).join('');
     var anchorOpts = '<option value="">请选择</option>' + ['4.2|TR4 中试技术评审', '5.4|ADCP 产品中试转产评审', '2.6|项目立项', '3.2|TR3 小试技术评审', '1.4|CDCP 产品概念决策评审'].map(function (x) {
       var a = x.split('|');
       return '<option value="' + a[0] + '">' + a[0] + ' ' + a[1] + '</option>';
@@ -2846,14 +4974,14 @@ function outOrderedBalls(arr, prog) {
       if (t.getAttribute('data-paf') === 'genWbs') {
         row.querySelector('[data-wbs-setup]').hidden = !gen.checked;
         if (gen.checked) {
-          if (!months.value) months.value = isShortType(type.value) ? '3' : '6';
-          if (!anchor.value) anchor.value = (isShortType(type.value) && months.value === '3') ? '4.2' : '5.4';
+          if (!months.value) months.value = '6';
+          if (!anchor.value) anchor.value = '5.4';
           if (!anchorDate.value && plan.value) anchorDate.value = plan.value;
         }
       }
       if (t.getAttribute('data-paf') === 'type' && gen.checked) {
-        months.value = isShortType(type.value) ? '3' : '6';
-        anchor.value = months.value === '3' ? '4.2' : '5.4';
+        if (!months.value) months.value = '6';
+        if (!anchor.value) anchor.value = '5.4';
       }
       if (t.getAttribute('data-paf') === 'plan' && gen.checked && !anchorDate.value) anchorDate.value = plan.value;
     });
@@ -2892,8 +5020,8 @@ function outOrderedBalls(arr, prog) {
       var badWbs = null;
       items.forEach(function (d) {
         if (!d.genWbs) return;
-        d.months = d.months || (isShortType(d.type) ? '3' : '6');
-        d.anchor = d.anchor || ((isShortType(d.type) && d.months === '3') ? '4.2' : '5.4');
+        if (d.months !== '4' && d.months !== '6') d.months = isShortType(d.type) ? '4' : '6';
+        d.anchor = d.anchor || '5.4';
         if (!d.anchorDate && d.plan) d.anchorDate = d.plan;
         if (!d.plan && d.anchorDate) d.plan = planFromAnchor(+(d.months || '4'), d.anchor, d.anchorDate) || null;
         if (!d.plan && !badWbs) badWbs = d.rowEl.querySelector('[data-paf="plan"]');
@@ -2905,10 +5033,11 @@ function outOrderedBalls(arr, prog) {
           must: '□', owner: d.owner, founded: TODAY, started: TODAY, plan: d.plan,
           actual: null, priority: d.priority, phase: '', note: d.note, isKey: !!d.isKey
         };
+        revivePurgedName(d.name);
         D.pool.push(p);
         APP.poolAdded.push(cloneObj(p));
         if (d.isKey) ensureKey(p);
-        if (d.genWbs && p.plan) upsertWbs(p.name, +(d.months || (isShortType(d.type) ? 3 : 6)), p.plan);
+        if (d.genWbs && p.plan) upsertWbs(p.name, +(d.months || (isShortType(d.type) ? 4 : 6)), p.plan);
       });
       appSave();
       closeModal();
@@ -2920,10 +5049,15 @@ function outOrderedBalls(arr, prog) {
     if (mode === 'pool-add') {
       if (D.pool.some(function (x) { return x.name === data.name; })) { toast('已存在同名项目，请更换项目名称'); return; }
       var p = { id: uid('p'), type: data.type, status: data.status || '未开展', done: '未完成', name: data.name, must: '□', owner: data.owner, founded: TODAY, started: TODAY, plan: data.plan || null, actual: null, priority: data.priority, phase: '', note: data.note, isKey: !!data.isKey };
+      revivePurgedName(data.name);
       D.pool.push(p);
       APP.poolAdded.push(cloneObj(p));
       if (data.isKey) ensureKey(p);
-      if (data.genWbs && data.plan) upsertWbs(data.name, +(data.months || '4'), data.plan);
+      if (data.genWbs && data.plan) {
+        if (data.wbsPhases && data.wbsPhases.length) applyWbsPhases(data.name, data.wbsPhases, data.months);
+        else upsertWbs(data.name, +(data.months || '4'), data.plan);
+      }
+      if (data.wbsDelayRecords) setProjectDelayRecords(data.name, data.wbsDelayRecords);
     } else if (mode === 'pool-edit') {
       var p = D.pool.filter(function (x) { return x.id === id; })[0];
       if (!p) return;
@@ -2945,8 +5079,13 @@ function outOrderedBalls(arr, prog) {
           WBS_BY_NORM[normalize(data.name)] = w0;
         }
         APP.mapPlan[data.name] = p.plan;
+        if (APP.delayRecords && APP.delayRecords[oldName]) {
+          APP.delayRecords[data.name] = APP.delayRecords[oldName];
+          delete APP.delayRecords[oldName];
+        }
       }
       syncWbsPlan(data.name, oldPlan, p.plan, data);
+      if (data.wbsDelayRecords) setProjectDelayRecords(data.name, data.wbsDelayRecords);
     } else if (mode === 'key-edit') {
       var k = D.keyProjects.filter(function (x) { return x.id === id; })[0];
       if (!k) return;
@@ -2957,8 +5096,10 @@ function outOrderedBalls(arr, prog) {
       if (p) { p.type = k.type; p.status = k.status; p.owner = k.owner; p.plan = k.plan; p.priority = k.priority; p.note = k.note; p.isKey = !!data.isKey; APP.poolPatches[p.id] = cloneObj(p); }
       if (!data.isKey) removeKeyByName(k.name);
       syncWbsPlan(k.name, oldPlan, k.plan, data);
+      if (data.wbsDelayRecords) setProjectDelayRecords(k.name, data.wbsDelayRecords);
     }
     appSave();
+    WBS_FORM_DRAFT = null;
     closeModal();
     render();
     toast('已保存');
@@ -2972,18 +5113,33 @@ function outOrderedBalls(arr, prog) {
 
   function syncWbsPlan(name, oldPlan, newPlan, data) {
     if (!newPlan) return;
+    if (data.genWbs && data.wbsPhases && data.wbsPhases.length) {
+      applyWbsPhases(name, data.wbsPhases, data.months);
+      APP.mapPlan[name] = newPlan;
+      return;
+    }
     var w = findWbsAny(name);
-    var short = isShortType(data.type);
-    var genMonths = data.months || (short ? '3' : '4');
-    var expectPhases = genMonths === '3' ? 3 : 5;
+    var genMonths = (data.months === '4' || data.months === '6') ? data.months : (isShortType(data.type) ? '4' : '6');
     if (data.genWbs) {
       if (APP.wbsHidden[name]) { restoreWbs(name); APP.mapPlan[name] = newPlan; return; }
-      if (!w || (short && w.phases.length !== expectPhases)) { upsertWbs(name, +genMonths, newPlan); APP.mapPlan[name] = newPlan; return; }
+      if (w && wbsIsCustom(w)) {
+        if (oldPlan !== newPlan) shiftWbsMonths(name, monthDelta(oldPlan, newPlan));
+        APP.mapPlan[name] = newPlan;
+        return;
+      }
+      if (!w || !wbsMatchesMonths(w, genMonths)) {
+        var wbsName = w ? w.name : name;
+        upsertWbs(wbsName, +genMonths, newPlan);
+        APP.mapPlan[name] = newPlan;
+        return;
+      }
     } else if (w) {
       hideWbs(name);
     }
     if (oldPlan !== newPlan && findWbsAny(name)) shiftWbsMonths(name, monthDelta(oldPlan, newPlan));
     APP.mapPlan[name] = newPlan;
+    var ww = findWbsAny(name);
+    if (ww) reflowWbsStageSchedule(ww);
   }
 
   function deletePoolProject(id) {
@@ -3068,6 +5224,7 @@ function outOrderedBalls(arr, prog) {
           APP.poolAdded = (APP.poolAdded || []).filter(function (x) { return x.id !== snap2.project.id; });
           delete APP.wbsOverride[snap2.project.name];
           delete APP.mapPlan[snap2.project.name];
+          if (APP.delayRecords) delete APP.delayRecords[snap2.project.name];
           appSave(); toast('已彻底删除');
         }
         openRecycle(); render();
@@ -3075,18 +5232,215 @@ function outOrderedBalls(arr, prog) {
     });
   }
 
+  function wbsOverrideActual(name, seq, w) {
+    var ov = OV.wbs || {};
+    var wants = [normalize(name || '')];
+    if (w) wants.push(normalize(w.name || ''));
+    var suffix = '|' + seq;
+    var keys = Object.keys(ov);
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i];
+      if (key.slice(-suffix.length) !== suffix) continue;
+      var prefix = key.slice(0, -suffix.length);
+      if (wants.indexOf(normalize(prefix)) < 0) continue;
+      var entry = ov[key];
+      if (entry && entry.actual) return entry.actual;
+    }
+    return null;
+  }
+
+  function phaseCycle(tasks, endActual) {
+    if (!tasks || !tasks.length || !endActual) return null;
+    var starts = tasks.map(function (t) { return t.start; }).filter(Boolean).sort();
+    if (!starts.length) return null;
+    var d = diffDays(starts[0], endActual);
+    return d != null && d >= 0 ? d : null;
+  }
+
   function projectWbsInfo(name) {
     var w = wbsFor(name);
-    if (!w) return { w: null, firstStart: null, kickActual: null };
+    if (!w) return { w: null, firstStart: null, kickActual: null, kickEnd: null, pilotActual: null, pilotEnd: null, smallActual: null, smallCycle: null, pilotCycle: null };
     var tasks = flattenWbs(w).map(taskEff);
     var first = tasks.filter(function (t) { return t.start; }).sort(function (a, b) { return String(a.start).localeCompare(String(b.start)); })[0];
     var kick = tasks.filter(function (t) { return t.name.indexOf('项目立项') >= 0 || t.seq === '2.6'; })[0];
-    return { w: w, firstStart: first ? first.start : null, kickActual: kick ? (kick.actual || null) : null };
+    var smallTasks = tasks.filter(function (t) { return String(t.phase || '').indexOf('小试') >= 0; });
+    var pilotTasks = tasks.filter(function (t) { return String(t.phase || '').indexOf('中试') >= 0; });
+    var small = tasks.filter(function (t) { return t.name.indexOf('小试技术评审') >= 0 || t.name.indexOf('TR3') >= 0; })[0] || (smallTasks.length ? smallTasks[smallTasks.length - 1] : null);
+    var pilot = tasks.filter(function (t) { return t.name.indexOf('中试技术评审') >= 0 || t.name.indexOf('TR4') >= 0 || t.seq === '4.2'; })[0] || (pilotTasks.length ? pilotTasks[pilotTasks.length - 1] : null);
+    var kickActual = (kick ? (kick.actual || null) : null) || wbsOverrideActual(name, '2.6', w);
+    var pilotActual = (pilot ? (pilot.actual || null) : null) || wbsOverrideActual(name, '4.2', w);
+    var smallActual = (small ? (small.actual || null) : null) || (small ? wbsOverrideActual(name, small.seq, w) : null);
+    return {
+      w: w, firstStart: first ? first.start : null,
+      kickActual: kickActual,
+      kickEnd: kick ? kick.end : null,
+      pilotActual: pilotActual,
+      pilotEnd: pilot ? pilot.end : null,
+      smallActual: smallActual,
+      smallCycle: phaseCycle(smallTasks, smallActual),
+      pilotCycle: phaseCycle(pilotTasks, pilotActual)
+    };
+  }
+
+  function productCycleTable(items) {
+    var h = '<div class="table-scroll"><table class="tbl pool-cycle-tbl"><thead><tr>';
+    h += '<th>产品 / 项目</th><th>类型</th><th>负责人</th><th>优先级</th><th>项目启动</th><th>计划完成</th><th>立项时间</th><th>小试完成时间</th><th>中试评审时间</th><th>实际完成时间</th><th>剩余 / 周期</th><th>小试周期</th><th>中试周期</th><th>产品开发周期</th><th>状态</th><th>完成情况</th><th>备注</th>';
+    h += '</tr></thead><tbody>';
+    if (!items.length) h += '<tr><td colspan="17"><div class="empty">暂无产品开发周期数据</div></td></tr>';
+    items.forEach(function (x) {
+      var p = x.p, isKey = p.isKey || D.keyProjects.some(function (k) { return k.name === p.name; });
+      h += '<tr>';
+      h += '<td class="name">' + (isKey ? '<span class="key-star">⭐</span>' : '') + delayName(p.name, p) + '</td>';
+      h += '<td class="nowrap">' + typeTag(p.type) + '</td>';
+      h += '<td class="nowrap">' + personTag(p.owner) + '</td>';
+      h += '<td>' + (p.priority ? tag(p.priority, p.priority === 'P0' ? 'rust' : p.priority === 'P1' ? 'amber' : 'gray') : '<span class="faint">—</span>') + '</td>';
+      h += '<td class="num">' + fmt(p.started) + '</td>';
+      h += '<td class="num plan-cell">' + planRange(p) + '</td>';
+      var accessory = isAccessoryProject(p);
+      var smallCycle = accessory ? null : projectSmallCycle(p), pilotCycle = accessory ? null : projectPilotCycle(p);
+      h += '<td class="num">' + (accessory ? '' : fmt(projectKickDate(p))) + '</td>';
+      h += '<td class="num">' + (accessory ? '' : fmt(projectSmallDate(p))) + '</td>';
+      h += '<td class="num">' + (accessory ? '' : fmt(projectPilotDate(p))) + '</td>';
+      h += '<td class="num">' + fmt(p.actual) + '</td>';
+      h += '<td>' + leftHTML(p) + '</td>';
+      h += '<td class="num">' + (accessory ? '' : (smallCycle != null ? smallCycle + ' 天' : '—')) + '</td>';
+      h += '<td class="num">' + (accessory ? '' : (pilotCycle != null ? pilotCycle + ' 天' : '—')) + '</td>';
+      h += '<td class="num"><b>' + x.days + ' 天</b></td>';
+      h += '<td>' + displayStatusChip(p) + '</td>';
+      h += '<td class="nowrap">' + doneTag(p.done) + '</td>';
+      h += '<td class="ellip" title="' + esc(p.note) + '">' + esc(p.note || '—') + '</td>';
+      h += '</tr>';
+    });
+    h += '</tbody></table></div>';
+    return h;
+  }
+
+  function cycleDimensionDef(dim) {
+    if (dim === 'small') return { name: '小试周期', desc: '项目启动至小试完成', val: projectSmallCycle, start: projectKickDate, end: projectSmallDate };
+    if (dim === 'pilot') return { name: '中试周期', desc: '小试完成至中试技术评审', val: projectPilotCycle, start: projectSmallDate, end: projectPilotDate };
+    return { name: '平均周期', desc: '产品开发周期（项目启动至中试技术评审）', val: productDevCycle, start: projectKickDate, end: projectPilotDate };
+  }
+
+  function openCycleDimensionModal(dim) {
+    var def = cycleDimensionDef(dim);
+    var selected = state.overview.cycleTypes || [];
+    var items = allCycleProjects().filter(function (p) { return msHas(p.type || '未分类', selected); }).map(function (p) {
+      var days = def.val(p);
+      return days == null ? null : { p: p, days: days, start: def.start(p), end: def.end(p) };
+    }).filter(Boolean).sort(function (a, b) {
+      return b.days - a.days || String(a.p.name).localeCompare(String(b.p.name), 'zh');
+    });
+    if (!items.length) {
+      openModal(def.name + ' · 最长 / 最短项目', '<div class="empty"><b>暂无' + esc(def.name) + '数据</b><br>' + esc(def.desc) + '日期填写完整后会显示</div>');
+      return;
+    }
+    var longest = items[0], shortest = items[items.length - 1];
+    var rows = [{ label: '最长周期', item: longest }];
+    if (shortest.p.name !== longest.p.name) rows.push({ label: '最短周期', item: shortest });
+    else rows[0].label = '最长 / 最短';
+    var scope = selected.length ? '筛选类型：' + esc(selected.join('、')) + '；' : '';
+    var h = '<div class="drawer-edit-hint">' + scope + '统计口径：' + esc(def.desc) + '；共 ' + items.length + ' 个有效项目。</div>';
+    h += '<div class="table-scroll"><table class="tbl cycle-dim-tbl"><thead><tr><th style="width:86px">对比</th><th>项目</th><th>类型</th><th>负责人</th><th>周期起点</th><th>周期终点</th><th>周期</th><th>状态</th></tr></thead><tbody>';
+    rows.forEach(function (row) {
+      var p = row.item.p;
+      h += '<tr>';
+      h += '<td class="nowrap"><span class="chip ' + (row.label.indexOf('最短') >= 0 ? 'done' : 'rust') + '">' + row.label + '</span></td>';
+      h += '<td class="name">' + delayName(p.name, p) + '</td>';
+      h += '<td class="nowrap">' + typeTag(p.type) + '</td>';
+      h += '<td class="nowrap">' + personTag(p.owner) + '</td>';
+      h += '<td class="num">' + fmt(row.item.start) + '</td>';
+      h += '<td class="num">' + fmt(row.item.end) + '</td>';
+      h += '<td class="num"><b>' + row.item.days + ' 天</b></td>';
+      h += '<td>' + displayStatusChip(p) + '</td>';
+      h += '</tr>';
+    });
+    h += '</tbody></table></div>';
+    openModal(def.name + ' · 最长 / 最短项目', h);
+    var modal = document.querySelector('.modal');
+    if (modal) modal.classList.add('wide');
+  }
+
+  function openProductCycleModal() {
+    var stats = productCycleStats(allCycleProjects());
+    var all = stats.list;
+    if (!all.length) {
+      openModal('产品开发周期 TOP5', '<div class="empty"><b>暂无产品开发周期数据</b><br>完成中试技术评审并填写中试评审时间后会显示</div>');
+      return;
+    }
+    var longest = all.slice().sort(function (a, b) { return b.days - a.days || String(a.p.name).localeCompare(String(b.p.name), 'zh'); }).slice(0, 5);
+    var shortest = all.slice().sort(function (a, b) { return a.days - b.days || String(a.p.name).localeCompare(String(b.p.name), 'zh'); }).slice(0, 5);
+    var h = all.length < 5 ? '<div class="drawer-edit-hint">当前仅有 ' + all.length + ' 个项目填写了实际中试评审时间，后续补充后会纳入 TOP5。</div>' : '';
+    h += '<div class="ds-title">产品开发周期最长 TOP5</div>' + productCycleTable(longest);
+    h += '<div class="ds-title" style="margin-top:18px">产品开发周期最短 TOP5</div>' + productCycleTable(shortest);
+    openModal('产品开发周期 TOP5', h);
+    var modal = document.querySelector('.modal');
+    if (modal) modal.classList.add('wide');
+  }
+
+  function isAccessoryProject(p) { return !!p && p.type === '配件'; }
+
+  function projectKickDate(p) {
+    if (!p) return null;
+    var info = projectWbsInfo(p.name);
+    return info.kickActual || p.founded || p.started || info.kickEnd || null;
+  }
+
+  function projectPilotDate(p) {
+    if (!p) return null;
+    var info = projectWbsInfo(p.name);
+    return info.pilotActual || p.pilotReview || null;
+  }
+
+  function projectSmallDate(p) {
+    if (!p) return null;
+    var info = projectWbsInfo(p.name);
+    return info.smallActual || p.smallReview || null;
+  }
+
+  function projectSmallCycle(p) {
+    if (!p || isAccessoryProject(p)) return null;
+    var start = projectKickDate(p), end = projectSmallDate(p);
+    if (!start || !end) return null;
+    var d = diffDays(start, end);
+    return d != null && d >= 0 ? d : null;
+  }
+
+  function projectPilotCycle(p) {
+    if (!p || isAccessoryProject(p)) return null;
+    var start = projectSmallDate(p), end = projectPilotDate(p);
+    if (!start || !end) return null;
+    var d = diffDays(start, end);
+    return d != null && d >= 0 ? d : null;
+  }
+
+  function allCycleProjects() {
+    var seen = {}, out = [];
+    (D.pool || []).forEach(function (p) { if (!seen[p.name]) { seen[p.name] = true; out.push(p); } });
+    (D.keyProjects || []).forEach(function (k) { if (!seen[k.name]) { seen[k.name] = true; out.push(k); } });
+    return out;
+  }
+
+  function productDevCycle(p) {
+    if (!p || isAccessoryProject(p)) return null;
+    var start = projectKickDate(p), end = projectPilotDate(p);
+    if (!start || !end) return null;
+    var d = diffDays(start, end);
+    return d != null && d >= 0 ? d : null;
+  }
+
+  function productCycleStats(list) {
+    var arr = (list || []).map(function (p) { return { p: p, days: productDevCycle(p) }; })
+      .filter(function (x) { return x.days != null && !isAccessoryProject(x.p); })
+      .sort(function (a, b) { return b.days - a.days || String(a.p.name).localeCompare(String(b.p.name), 'zh'); });
+    if (!arr.length) return { list: arr, avg: '—', max: null, min: null };
+    var sum = arr.reduce(function (a, x) { return a + x.days; }, 0);
+    return { list: arr, avg: Math.round(sum / arr.length), max: arr[0].days, min: arr[arr.length - 1].days };
   }
 
   function wbsDrawerSection(w) {
     if (!w) return '';
     var s = wbsStats(w);
+    var dm = delayedTaskMap(w.name);
     var h = '<div class="drawer-section"><div class="ds-title">WBS 进度</div>';
     h += '<div class="progress-line"><div class="bar"><i class="' + (s.late ? 'delay' : '') + '" style="width:' + s.pct + '%"></i></div><b>' + s.pct + '%</b><span class="faint" style="font-size:10.5px">' + s.done + '/' + s.total + ' 任务 · 延期 ' + s.late + '</span></div>';
     h += '<div class="timeline" style="margin-top:14px">';
@@ -3097,8 +5451,17 @@ function outOrderedBalls(arr, prog) {
       var risky = tt.some(taskRisk);
       var ends = tt.map(function (t) { return t.end; }).filter(Boolean).sort();
       var planEnd = ends.length ? ends[ends.length - 1] : null;
+      var dEnds = {};
+      tt.forEach(function (t) {
+        (dm[t.taskKey] || []).forEach(function (v) {
+          if (!dEnds[v.seq] || String(v.end) > String(dEnds[v.seq])) dEnds[v.seq] = v.end;
+        });
+      });
+      var delayTxt = Object.keys(dEnds).sort(function (a, b) { return (+a || 0) - (+b || 0); }).map(function (seq) {
+        return '<span class="delay-inline">' + esc(seq) + '次延期：' + fmt(dEnds[seq]) + '</span>';
+      }).join('');
       h += '<div class="tl-item ' + (dd === tt.length ? 'done' : lateN ? 'delay' : risky ? 'risk' : '') + '">';
-      h += '<span class="tl-dot"></span><div class="tl-main"><b>' + esc(ph.name) + '</b><span>' + dd + ' / ' + tt.length + ' 完成 · ' + pct(dd, tt.length) + '%' + (planEnd ? ' · 计划完成 ' + fmt(planEnd) : '') + '</span></div></div>';
+      h += '<span class="tl-dot"></span><div class="tl-main"><b>' + esc(ph.name) + '</b><span>' + dd + ' / ' + tt.length + ' 完成 · ' + pct(dd, tt.length) + '%' + (planEnd ? ' · 计划完成 ' + fmt(planEnd) : '') + delayTxt + '</span></div></div>';
     });
     h += '</div>';
     h += '<button class="btn" style="margin-top:6px;border:1px solid var(--line-strong);background:var(--card);padding:6px 12px;font-size:11.5px" data-act="goto-wbs" data-id="' + esc(w.name) + '">打开 WBS 任务清单 →</button>';
@@ -3112,14 +5475,27 @@ function outOrderedBalls(arr, prog) {
     var key = D.keyProjects.filter(function (k) { return k.name === p.name; })[0];
     var w = wbsFor(p.name);
     var pinfo = projectWbsInfo(p.name);
-    var h = '<h3>' + esc(p.name) + '</h3><div class="drawer-tags">' + displayStatusChip(p) + typeTag(p.type) + (p.priority ? tag(p.priority, p.priority === 'P0' ? 'rust' : 'amber') : '') + (p.must === '✅' ? tag('必做项', 'teal') : '') + '</div>';
+    var h = '<h3>' + delayName(p.name, p) + '</h3><div class="drawer-tags">' + displayStatusChip(p) + typeTag(p.type) + (p.priority ? tag(p.priority, p.priority === 'P0' ? 'rust' : 'amber') : '') + (p.must === '✅' ? tag('必做项', 'teal') : '') + '</div>';
     if (p.note) h += '<div class="drawer-section"><div class="ds-title">备注 / 风险说明</div><div class="note-box">' + esc(p.note) + '</div></div>';
-    h += '<div class="drawer-section"><div class="ds-title">项目信息</div><dl class="kv">';
+    h += '<div class="drawer-section"><div class="ds-title">项目信息</div><div class="drawer-edit-hint">日期字段可直接编辑，保存后同步至项目池与重点项目</div><dl class="kv">';
     h += '<dt>负责人</dt><dd>' + personTag(p.owner) + '</dd>';
-    h += '<dt>启动时间</dt><dd><input class="date-in" type="date" value="' + esc(pinfo.firstStart || p.started || '') + '" data-pooledit="start" data-id="' + p.id + '"></dd>';
-    h += '<dt>立项时间</dt><dd><input class="date-in" type="date" value="' + esc(pinfo.kickActual || p.founded || '') + '" data-pooledit="kick" data-id="' + p.id + '"></dd>';
-    h += '<dt>计划完成时间</dt><dd><input class="date-in" type="date" value="' + esc(p.plan || '') + '" data-pooledit="plan" data-id="' + p.id + '">' + (p.plan && p.done !== '已完成' ? ' <span class="faint">（' + (leftDays(p) < 0 ? '延期 ' + Math.abs(leftDays(p)) + ' 天' : '剩 ' + leftDays(p) + ' 天') + '）</span>' : '') + '</dd>';
+    h += '<dt>启动时间</dt><dd><input class="date-in" type="date" value="' + esc(p.started || '') + '" data-pooledit="start" data-id="' + p.id + '"></dd>';
+    if (!isAccessoryProject(p)) {
+      h += '<dt>立项时间</dt><dd><input class="date-in" type="date" value="' + esc(pinfo.kickActual || p.founded || '') + '" data-pooledit="kick" data-id="' + p.id + '"></dd>';
+      h += '<dt>小试完成时间</dt><dd><input class="date-in" type="date" value="' + esc(pinfo.smallActual || p.smallReview || '') + '" data-pooledit="small" data-id="' + p.id + '"></dd>';
+      h += '<dt>中试评审时间</dt><dd><input class="date-in" type="date" value="' + esc(pinfo.pilotActual || p.pilotReview || '') + '" data-pooledit="pilot" data-id="' + p.id + '"></dd>';
+    }
+    h += '<dt>计划完成时间</dt><dd><input class="date-in" type="date" value="' + esc(p.plan || '') + '" data-pooledit="plan" data-id="' + p.id + '">' + (p.plan && p.done !== '已完成' ? ' <span class="faint">（' + (leftDays(p) < 0 ? '延期 ' + Math.abs(leftDays(p)) + ' 天' : '剩 ' + leftDays(p) + ' 天') + '）</span>' : '') + delayPlanLines(p) + '</dd>';
     h += '<dt>实际完成时间</dt><dd><input class="date-in" type="date" value="' + esc(p.actual || '') + '" data-pooledit="actual" data-id="' + p.id + '"></dd>';
+    if (!isAccessoryProject(p)) {
+      var sc = projectSmallCycle(p), pc = projectPilotCycle(p);
+      h += '<dt>小试周期</dt><dd><span class="' + (sc != null ? 'days-done' : 'faint') + '">' + (sc != null ? sc + ' 天' : '—') + '</span></dd>';
+      h += '<dt>中试周期</dt><dd><span class="' + (pc != null ? 'days-done' : 'faint') + '">' + (pc != null ? pc + ' 天' : '—') + '</span></dd>';
+    }
+    var dcycle = productDevCycle(p);
+    if (dcycle != null) {
+      h += '<dt>产品开发周期</dt><dd><span class="days-done">' + dcycle + ' 天</span></dd>';
+    }
     h += '<dt>状态 / 完成情况</dt><dd>' + displayStatusChip(p) + doneTag(p.done) + '</dd>';
     h += '</dl></div>';
     h += wbsDrawerSection(w);
@@ -3142,21 +5518,28 @@ function outOrderedBalls(arr, prog) {
     var w = wbsFor(p.name);
     if (kind === 'start') {
       p.started = val || null;
-      if (w) {
-        var first = flattenWbs(w).map(taskEff).filter(function (t) { return t.start; }).sort(function (a, b) { return String(a.start).localeCompare(String(b.start)); })[0];
-        if (first && val) {
-          var delta = diffDays(first.start, val);
-          var newEnd = first.end ? iso(new Date(parse(first.end).getTime() + delta * 86400000)) : first.end;
-          setOV('wbs', first.taskKey, { start: val, end: newEnd });
-        }
-      }
       if (key) { key.started = val || null; APP.keyPatches[key.id] = cloneObj(key); }
     } else if (kind === 'kick') {
+      p.founded = val || null;
       if (w) {
         var kick = flattenWbs(w).map(taskEff).filter(function (t) { return t.name.indexOf('项目立项') >= 0 || t.seq === '2.6'; })[0];
         if (kick) setOV('wbs', kick.taskKey, { actual: val || null, done: val ? '已完成' : kick.done });
       }
       if (key) { key.founded = val || null; APP.keyPatches[key.id] = cloneObj(key); }
+    } else if (kind === 'small') {
+      p.smallReview = val || null;
+      if (w) {
+        var small = flattenWbs(w).map(taskEff).filter(function (t) { return t.name.indexOf('小试技术评审') >= 0 || t.name.indexOf('TR3') >= 0; })[0];
+        if (small) setOV('wbs', small.taskKey, { actual: val || null, done: val ? '已完成' : small.done });
+      }
+      if (key) { key.smallReview = p.smallReview; APP.keyPatches[key.id] = cloneObj(key); }
+    } else if (kind === 'pilot') {
+      p.pilotReview = val || null;
+      if (w) {
+        var pilot = flattenWbs(w).map(taskEff).filter(function (t) { return t.name.indexOf('中试技术评审') >= 0 || t.seq === '4.2'; })[0];
+        if (pilot) setOV('wbs', pilot.taskKey, { actual: val || null, done: val ? '已完成' : pilot.done });
+      }
+      if (key) { key.pilotReview = p.pilotReview; APP.keyPatches[key.id] = cloneObj(key); }
     } else if (kind === 'plan') {
       var oldPlan = p.plan;
       p.plan = val || null;
@@ -3180,18 +5563,90 @@ function outOrderedBalls(arr, prog) {
     if (!k) return;
     var w = wbsFor(k.name);
     var kinfo = projectWbsInfo(k.name);
-    var h = '<h3>' + esc(k.name) + '</h3><div class="drawer-tags">' + displayStatusChip(k) + typeTag(k.type) + (k.priority ? tag(k.priority, k.priority === 'P0' ? 'rust' : 'amber') : '') + (w ? tag('WBS 已拆解', 'teal') : '') + '</div>';
+    var h = '<h3>' + delayName(k.name, k) + '</h3><div class="drawer-tags">' + displayStatusChip(k) + typeTag(k.type) + (k.priority ? tag(k.priority, k.priority === 'P0' ? 'rust' : 'amber') : '') + (w ? tag('WBS 已拆解', 'teal') : '') + '</div>';
     if (k.note) h += '<div class="drawer-section"><div class="ds-title">备注 / 跟踪说明</div><div class="note-box">' + esc(k.note) + '</div></div>';
-    h += '<div class="drawer-section"><div class="ds-title">项目信息</div><dl class="kv">';
+    h += '<div class="drawer-section"><div class="ds-title">项目信息</div><div class="drawer-edit-hint">日期字段可直接编辑，保存后同步至项目池与重点项目</div><dl class="kv">';
     h += '<dt>负责人</dt><dd>' + personTag(k.owner) + '</dd>';
-    h += '<dt>启动时间</dt><dd>' + fmt(kinfo.firstStart) + '</dd>';
-    h += '<dt>立项时间</dt><dd>' + fmt(kinfo.kickActual) + '</dd>';
-    h += '<dt>计划完成时间</dt><dd>' + fmt(k.plan) + (k.plan && k.done !== '已完成' ? ' <span class="faint">（' + (leftDays(k) < 0 ? '延期 ' + Math.abs(leftDays(k)) + ' 天' : '剩 ' + leftDays(k) + ' 天') + '）</span>' : '') + '</dd>';
-    h += '<dt>实际完成时间</dt><dd>' + fmt(k.actual) + '</dd>';
+    h += '<dt>启动时间</dt><dd><input class="date-in" type="date" value="' + esc(k.started || '') + '" data-keyedit="start" data-id="' + k.id + '"></dd>';
+    if (!isAccessoryProject(k)) {
+      h += '<dt>立项时间</dt><dd><input class="date-in" type="date" value="' + esc(kinfo.kickActual || k.founded || '') + '" data-keyedit="kick" data-id="' + k.id + '"></dd>';
+      h += '<dt>小试完成时间</dt><dd><input class="date-in" type="date" value="' + esc(kinfo.smallActual || k.smallReview || '') + '" data-keyedit="small" data-id="' + k.id + '"></dd>';
+      h += '<dt>中试评审时间</dt><dd><input class="date-in" type="date" value="' + esc(kinfo.pilotActual || k.pilotReview || '') + '" data-keyedit="pilot" data-id="' + k.id + '"></dd>';
+    }
+    h += '<dt>计划完成时间</dt><dd><input class="date-in" type="date" value="' + esc(k.plan || '') + '" data-keyedit="plan" data-id="' + k.id + '">' + (k.plan && k.done !== '已完成' ? ' <span class="faint">（' + (leftDays(k) < 0 ? '延期 ' + Math.abs(leftDays(k)) + ' 天' : '剩 ' + leftDays(k) + ' 天') + '）</span>' : '') + delayPlanLines(k) + '</dd>';
+    h += '<dt>实际完成时间</dt><dd><input class="date-in" type="date" value="' + esc(k.actual || '') + '" data-keyedit="actual" data-id="' + k.id + '"></dd>';
+    if (!isAccessoryProject(k)) {
+      var ksc = projectSmallCycle(k), kpc = projectPilotCycle(k);
+      h += '<dt>小试周期</dt><dd><span class="' + (ksc != null ? 'days-done' : 'faint') + '">' + (ksc != null ? ksc + ' 天' : '—') + '</span></dd>';
+      h += '<dt>中试周期</dt><dd><span class="' + (kpc != null ? 'days-done' : 'faint') + '">' + (kpc != null ? kpc + ' 天' : '—') + '</span></dd>';
+    }
+    var kcycle = productDevCycle(k);
+    if (kcycle != null) {
+      h += '<dt>产品开发周期</dt><dd><span class="days-done">' + kcycle + ' 天</span></dd>';
+    }
     h += '<dt>状态 / 完成情况</dt><dd>' + displayStatusChip(k) + doneTag(k.done) + '</dd>';
     h += '</dl></div>';
     h += wbsDrawerSection(w);
     openDrawer('KEY PROJECT DETAIL', h);
+    bindKeyInline(k.id);
+  }
+
+  function bindKeyInline(id) {
+    $$('[data-keyedit]').forEach(function (inp) {
+      inp.addEventListener('click', function (ev) { ev.stopPropagation(); });
+      inp.addEventListener('change', function () { updateKeyDate(id, this.getAttribute('data-keyedit'), this.value); });
+    });
+  }
+
+  function updateKeyDate(id, kind, val) {
+    var k = D.keyProjects.filter(function (x) { return x.id === id; })[0];
+    if (!k) return;
+    var p = D.pool.filter(function (x) { return x.name === k.name; })[0];
+    var w = wbsFor(k.name);
+    if (kind === 'start') {
+      k.started = val || null;
+      if (p) { p.started = val || null; APP.poolPatches[p.id] = cloneObj(p); }
+    } else if (kind === 'kick') {
+      k.founded = val || null;
+      if (p) { p.founded = val || null; APP.poolPatches[p.id] = cloneObj(p); }
+      if (w) {
+        var kick = flattenWbs(w).map(taskEff).filter(function (t) { return t.name.indexOf('项目立项') >= 0 || t.seq === '2.6'; })[0];
+        if (kick) setOV('wbs', kick.taskKey, { actual: val || null, done: val ? '已完成' : '未完成' });
+      }
+    } else if (kind === 'small') {
+      k.smallReview = val || null;
+      if (p) { p.smallReview = k.smallReview; APP.poolPatches[p.id] = cloneObj(p); }
+      if (w) {
+        var small = flattenWbs(w).map(taskEff).filter(function (t) { return t.name.indexOf('小试技术评审') >= 0 || t.name.indexOf('TR3') >= 0; })[0];
+        if (small) setOV('wbs', small.taskKey, { actual: val || null, done: val ? '已完成' : '未完成' });
+      }
+    } else if (kind === 'pilot') {
+      k.pilotReview = val || null;
+      if (p) { p.pilotReview = val || null; APP.poolPatches[p.id] = cloneObj(p); }
+      if (w) {
+        var pilot = flattenWbs(w).map(taskEff).filter(function (t) { return t.name.indexOf('中试技术评审') >= 0 || t.seq === '4.2'; })[0];
+        if (pilot) setOV('wbs', pilot.taskKey, { actual: val || null, done: val ? '已完成' : '未完成' });
+      }
+    } else if (kind === 'plan') {
+      var oldPlan = k.plan;
+      k.plan = val || null;
+      APP.mapPlan[k.name] = k.plan;
+      if (p) { p.plan = k.plan; APP.poolPatches[p.id] = cloneObj(p); }
+      if (w && k.plan) shiftWbsMonths(k.name, monthDelta(oldPlan, k.plan));
+    } else if (kind === 'actual') {
+      k.actual = val || null;
+      if (val) k.done = '已完成';
+      if (p) {
+        p.actual = k.actual;
+        if (val) p.done = '已完成';
+        APP.poolPatches[p.id] = cloneObj(p);
+      }
+    }
+    APP.keyPatches[k.id] = cloneObj(k);
+    appSave();
+    render();
+    openKey(id);
+    toast('已更新');
   }
 
   function openMap(type, text) {
@@ -3207,8 +5662,10 @@ function outOrderedBalls(arr, prog) {
     h += '<dt>推导状态</dt><dd>' + chip(item.status) + '</dd>';
     h += '</dl></div>';
     if (matched) {
-      h += '<div class="drawer-section"><div class="ds-title">匹配到工作池项目</div><div class="note-box" style="border-left-color:var(--blue)"><b>' + esc(matched.name) + '</b><br>' + esc(matched.owner) + ' · ' + esc(matched.type) + ' · 计划完成 ' + fmt(matched.plan) + '<br>状态：' + esc(matched.status) + ' · ' + esc(poolState(matched) === 'done' ? '已完成' : '未完成') + '</div>';
+      h += '<div class="drawer-section"><div class="ds-title">匹配到工作池项目</div><div class="note-box" style="border-left-color:var(--blue)"><b>' + esc(matched.name) + '</b><br>' + esc(matched.owner) + ' · ' + esc(matched.type) + ' · 计划完成 ' + fmt(matched.plan) + delayPlanLines(matched) + '<br>状态：' + esc(matched.status) + ' · ' + esc(poolState(matched) === 'done' ? '已完成' : '未完成') + '</div>';
       h += '<button class="panel-link" style="margin-top:10px" data-act="open-pool" data-id="' + matched.id + '">打开项目详情 →</button></div>';
+      var mw = wbsFor(matched.name);
+      if (mw) h += wbsDrawerSection(mw);
     } else {
       h += '<div class="drawer-section"><div class="ds-title">说明</div><div class="note-box">该规划条目未直接匹配到工作池项目，状态按原文推导。</div></div>';
     }
@@ -3224,8 +5681,10 @@ function outOrderedBalls(arr, prog) {
     var pct = Math.round(pctRaw);
     var stageName = OUT_STAGES[stageIdx] ? OUT_STAGES[stageIdx].label : '寻源';
     var statusText = outStatus(o);
+    var statusOpts = ['待启动', '正常', '延期风险', '延期', '取消'].map(function (s) {
+      return '<option value="' + s + '"' + (statusText === s ? ' selected' : '') + '>' + s + '</option>';
+    }).join('');
     var h = '<h3>' + esc(o.name) + '</h3><div class="drawer-tags">' + outStatusChip(statusText) + chip(o.progress === '完成引进' ? 'done' : o.progress === '不引进' ? 'paused' : 'active', o.progress) + tag(o.ptype, 'plain') + '</div>';
-    h += '<div class="drawer-inline-actions"><button type="button" class="btn" data-act="out-edit" data-id="' + esc(o.id) + '">编辑信息</button></div>';
     h += '<div class="drawer-section"><div class="ds-title">引进进度</div>';
     if (stageIdx >= 5) {
       h += '<div class="out-progress-note danger">当前处于「不引进」垃圾桶，未进入引进流程。</div>';
@@ -3236,21 +5695,69 @@ function outOrderedBalls(arr, prog) {
       h += '</div><div class="out-progress-now">当前阶段：<b>' + stageName + '</b></div>';
     }
     h += '</div>';
-    h += '<div class="drawer-section"><div class="ds-title">基本信息</div><dl class="kv">';
-    h += '<dt>供应商</dt><dd>' + esc(o.supplier || '—') + '</dd>';
-    h += '<dt>产品类型</dt><dd>' + esc(o.ptype || '—') + '</dd>';
-    h += '<dt>状态</dt><dd>' + outStatusChip(statusText) + '</dd>';
-    h += '<dt>计划完成时间</dt><dd>' + fmt(o.planAdopt) + '</dd>';
-    h += '<dt>实际完成时间</dt><dd>' + fmt(o.actualDate || o.adoptDate) + '</dd>';
-    h += '</dl></div>';
-    h += '<div class="drawer-section"><div class="ds-title">样品与测试</div><div class="timeline">';
-    h += '<div class="tl-item ' + (o.sample1Date ? '' : '') + '"><span class="tl-dot"></span><div class="tl-main"><b>第一次样品 · ' + esc(o.sample1 || '—') + '</b><span>接收 ' + fmt(o.sample1Date) + ' · 确认 ' + fmt(o.confirm1Date) + '</span>' + (o.result1 ? '<div class="task-meta" style="margin-top:4px;line-height:1.6">' + esc(o.result1) + '</div>' : '') + '</div></div>';
-    if (o.round2 || o.sample2Date) {
-      h += '<div class="tl-item ' + (o.adopted ? 'done' : '') + '"><span class="tl-dot"></span><div class="tl-main"><b>第二次样品</b><span>接收 ' + fmt(o.sample2Date) + (o.adopted ? ' · 已确认引进' : '') + '</span>' + (o.result2 ? '<div class="task-meta" style="margin-top:4px;line-height:1.6">' + esc(o.result2) + '</div>' : '') + '</div></div>';
-    }
-    h += '<div class="tl-item ' + (o.adopted ? 'done' : '') + '"><span class="tl-dot"></span><div class="tl-main"><b>引进决策</b><span>' + (o.adopted ? '已引进 · ' + fmt(o.adoptDate) : '未引进 · 目标 ' + fmt(o.planAdopt)) + '</span></div></div>';
-    h += '</div></div>';
+    h += '<div class="drawer-section"><div class="ds-title">基本信息</div><form id="outDrawerForm" class="form-grid">';
+    h += '<label class="full">产品名称 *<input name="name" required value="' + esc(o.name || '') + '"></label>';
+    h += '<label>供应商<input name="supplier" value="' + esc(o.supplier || '') + '"></label>';
+    h += '<label>产品类型<select name="ptype">' + outTypeOpts(o.ptype) + '</select></label>';
+    h += '<label>状态<select name="status">' + statusOpts + '</select></label>';
+    h += '<label>计划完成时间<input type="date" name="planAdopt" value="' + esc(o.planAdopt || '') + '"></label>';
+    h += '<label>一轮测试完成时间<input type="date" name="confirm1Date" value="' + esc(o.confirm1Date || '') + '"></label>';
+    h += '<label>二轮测试完成时间<input type="date" name="confirm2Date" value="' + esc(o.confirm2Date || '') + '"></label>';
+    h += '<label>确认引进时间<input type="date" name="adoptDate" value="' + esc(o.adoptDate || '') + '"></label>';
+    h += '<label>实际完成时间<input type="date" name="actualDate" value="' + esc(o.actualDate || '') + '"></label>';
+    h += '<div class="form-actions"><button type="button" class="btn danger-solid out-del-btn" id="outDrawerDel">删除</button><button type="button" class="btn" data-act="close-drawer">关闭</button><button type="submit" class="btn primary">保存</button></div>';
+    h += '</form></div>';
     openDrawer('OUTSOURCING DETAIL', h);
+    $('#outDrawerDel').addEventListener('click', function () {
+      if (!confirm('确定删除“' + o.name + '”吗？删除后不可恢复。')) return;
+      APP.outsourceDeleted = APP.outsourceDeleted || [];
+      if (APP.outsourceDeleted.indexOf(id) < 0) APP.outsourceDeleted.push(id);
+      D.outsourcing = D.outsourcing.filter(function (x) { return x.id !== id; });
+      APP.outsourceAdded = (APP.outsourceAdded || []).filter(function (x) { return x && x.id !== id; });
+      delete APP.outsourcePatches[id];
+      delete APP.outsourceMoves[id];
+      Object.keys(APP.outOrder || {}).forEach(function (k) {
+        APP.outOrder[k] = (APP.outOrder[k] || []).filter(function (x) { return x !== id; });
+      });
+      appSave();
+      closeDrawer();
+      render();
+      toast('已删除该外协产品');
+    });
+    $('#outDrawerForm').addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var el = this.elements;
+      var name = el['name'].value.trim();
+      if (!name) { toast('请输入产品名称'); el['name'].focus(); return; }
+      var newStatus = el['status'].value;
+      var oldProg = o.progress;
+      var newProg = o.progress;
+      if (newStatus === '待启动') newProg = '寻源中';
+      else if (newStatus === '取消') newProg = '不引进';
+      else if (outStageIndex(o.progress) === 5) newProg = '寻源中';
+      var patch = {
+        name: name,
+        supplier: el['supplier'].value.trim(),
+        ptype: el['ptype'].value,
+        status: newStatus,
+        statusManual: true,
+        planAdopt: el['planAdopt'].value || null,
+        confirm1Date: el['confirm1Date'].value || null,
+        confirm2Date: el['confirm2Date'].value || null,
+        adoptDate: el['adoptDate'].value || null,
+        actualDate: el['actualDate'].value || '',
+        progress: newProg,
+        adopted: newProg === '完成引进'
+      };
+      Object.assign(o, patch);
+      APP.outsourcePatches[id] = Object.assign({}, APP.outsourcePatches[id] || {}, patch);
+      if (newProg !== oldProg) APP.outsourceMoves[id] = newProg;
+      appSave();
+      closeDrawer();
+      render();
+      openOut(id);
+      toast('外协信息已更新');
+    });
   }
 
   function colorTypeOpts(selected) {
@@ -3272,7 +5779,7 @@ function outOrderedBalls(arr, prog) {
     return '<div class="batch-row color-batch-row">' +
       '<label>SPU *<input data-caf="spu" placeholder="如 PLA-Basic"></label>' +
       '<label>颜色名 *<input data-caf="color" placeholder="如 深灰"></label>' +
-      '<label>颜色参考<input data-caf="ref" placeholder="如 拓竹深灰实物样品"></label>' +
+      '<label>颜色参考<input data-caf="ref" placeholder="如 PANTONE 186C / #C8102E"></label>' +
       '<label>项目类型<select data-caf="ctype">' + colorTypeOpts('') + '</select></label>' +
       '<label>需求部门<select data-caf="dept">' + colorDeptOpts('') + '</select></label>' +
       '<label>期望交付时间<input type="date" data-caf="due"></label>' +
@@ -3318,7 +5825,7 @@ function outOrderedBalls(arr, prog) {
       if (bad) { bad.focus(); toast('SPU 和颜色名为必填项'); return; }
       items.forEach(function (d) {
         var c = {
-          id: uid('c'), request: TODAY, status: '未启动', done: '未完成',
+          id: uid('c'), request: TODAY, status: '未开展', done: '未完成',
           dept: d.dept, spu: d.spu, ctype: d.ctype, color: d.color, ref: d.ref,
           due: d.due, trial: '', finish: null, note: ''
         };
@@ -3338,7 +5845,7 @@ function outOrderedBalls(arr, prog) {
     var h = '<form id="colorEditForm" class="form-grid">';
     h += '<label>SPU *<input name="spu" required value="' + esc(c.spu || '') + '"></label>';
     h += '<label>颜色名 *<input name="color" required value="' + esc(c.color || '') + '"></label>';
-    h += '<label class="full">颜色参考<input name="ref" value="' + esc(c.ref || '') + '"></label>';
+    h += '<label class="full">颜色参考（支持 PANTONE 色号 / HEX）<input name="ref" placeholder="如 PANTONE 186C 或 #C8102E" value="' + esc(c.ref || '') + '"></label>';
     h += '<label>项目类型<select name="ctype">' + colorTypeOpts(c.ctype) + '</select></label>';
     h += '<label>需求部门<select name="dept">' + colorDeptOpts(c.dept) + '</select></label>';
     h += '<label>状态<select name="status">' + colorStatusOpts(st) + '</select></label>';
@@ -3357,12 +5864,14 @@ function outOrderedBalls(arr, prog) {
       var color = el['color'].value.trim();
       if (!spu) { toast('请输入 SPU'); el['spu'].focus(); return; }
       if (!color) { toast('请输入颜色名'); el['color'].focus(); return; }
+      var finishVal = el['finish'].value || null;
       var patch = {
         spu: spu, color: color, ref: el['ref'].value.trim(),
         ctype: el['ctype'].value, dept: el['dept'].value,
         status: el['status'].value, due: el['due'].value || null,
         request: el['request'].value || null, trial: el['trial'].value.trim(),
-        finish: el['finish'].value || null, note: el['note'].value.trim()
+        finish: finishVal, done: finishVal ? '已完成' : (c.finish ? '未完成' : c.done),
+        note: el['note'].value.trim()
       };
       Object.assign(c, patch);
       APP.colorPatches[id] = Object.assign({}, APP.colorPatches[id] || {}, patch);
@@ -3420,7 +5929,7 @@ function outOrderedBalls(arr, prog) {
     var items = dataRows.map(function (r) {
       var get = function (k) { var ix = idx[k]; return ix >= 0 ? String(r[ix] == null ? '' : r[ix]).trim() : ''; };
       var status = get('status');
-      if (COLOR_STATUSES.indexOf(status) < 0) status = '未启动';
+      if (COLOR_STATUSES.indexOf(status) < 0) status = '未开展';
       return { spu: get('spu'), color: get('color'), ref: get('ref'), ctype: get('ctype'), dept: get('dept'), due: normImportDate(get('due')), status: status, note: get('note') };
     }).filter(function (x) { return x.spu || x.color; });
     if (!items.length) { toast('未识别到 SPU 或颜色名，请确认文件表头'); return; }
@@ -3448,7 +5957,7 @@ function outOrderedBalls(arr, prog) {
     $$('#modalBody [data-color-imp-save]').forEach(function (b) { b.addEventListener('click', saveColorImported); });
   }
   function downloadColorTemplate() {
-    var csv = '\uFEFFSPU,颜色名,颜色参考,项目类型,需求部门,期望交付时间,状态,备注\nPLA-Basic,深灰,拓竹深灰实物样品,标准品新增色,产品部,2027-03-31,未启动,示例\n';
+    var csv = '\uFEFFSPU,颜色名,颜色参考,项目类型,需求部门,期望交付时间,状态,备注\nPLA-Basic,深灰,拓竹深灰实物样品,标准品新增色,产品部,2027-03-31,未开展,示例\n';
     var blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     var a = document.createElement('a');
     a.href = URL.createObjectURL(blob); a.download = '批量导入配色模板.csv'; a.click();
@@ -3464,7 +5973,7 @@ function outOrderedBalls(arr, prog) {
       if (!spu || !color) { skipped++; return; }
       if (D.colors.some(function (x) { return x.spu === spu && x.color === color; })) { skipped++; return; }
       var status = fv('status');
-      if (COLOR_STATUSES.indexOf(status) < 0) status = '未启动';
+      if (COLOR_STATUSES.indexOf(status) < 0) status = '未开展';
       var c = {
         id: uid('c'), request: TODAY, status: status, done: '未完成',
         dept: fv('dept') || '产品部', spu: spu, ctype: fv('ctype') || '标准品新增色',
@@ -3484,18 +5993,152 @@ function outOrderedBalls(arr, prog) {
     var c = D.colors.filter(function (x) { return x.id === id; })[0];
     if (!c) return;
     var s = colorStatus(c);
-    var cyc = c.request && c.finish ? diffDays(c.request, c.finish) : null;
-    var h = '<h3><span class="swatch" style="width:22px;height:22px;vertical-align:-3px;' + colorStyle(c.color) + '"></span> ' + esc(c.spu) + ' · ' + esc(c.color) + '</h3><div class="drawer-tags">' + colorStatusChip(s) + tag(c.ctype, 'plain') + tag(c.dept, 'gray') + '</div>';
-    h += '<div class="drawer-section"><div class="ds-title">需求信息</div><dl class="kv">';
-    h += '<dt>需求提交</dt><dd>' + fmt(c.request) + '</dd>';
-    h += '<dt>期望交付</dt><dd>' + fmt(c.due) + '</dd>';
-    h += '<dt>试色类型</dt><dd>' + esc(c.trial || '—') + '</dd>';
-    h += '<dt>完成时间</dt><dd>' + fmt(c.finish) + (cyc != null ? ' <span class="faint">（周期 ' + cyc + ' 天）</span>' : '') + '</dd>';
-    h += '<dt>颜色参考</dt><dd>' + esc(c.ref || '—') + '</dd>';
-    h += '<dt>项目类型</dt><dd>' + esc(c.ctype) + '</dd>';
-    h += '</dl></div>';
-    if (c.note) h += '<div class="drawer-section"><div class="ds-title">备注</div><div class="note-box">' + esc(c.note) + '</div></div>';
+    var h = '<h3><span class="swatch" style="width:22px;height:22px;vertical-align:-3px;' + colorStyle(c.color, c.ref) + '"></span> ' + esc(c.spu) + ' · ' + esc(c.color) + '</h3><div class="drawer-tags">' + colorStatusChip(s) + tag(c.ctype, 'plain') + tag(c.dept, 'gray') + '</div>';
+    h += '<form id="colorDrawerForm" class="form-grid">';
+    h += '<label>SPU *<input name="spu" required value="' + esc(c.spu || '') + '"></label>';
+    h += '<label>颜色名 *<input name="color" required value="' + esc(c.color || '') + '"></label>';
+    h += '<label class="full">颜色参考（支持 PANTONE 色号 / HEX）<input name="ref" placeholder="如 PANTONE 186C 或 #C8102E" value="' + esc(c.ref || '') + '"></label>';
+    h += '<label>项目类型<select name="ctype">' + colorTypeOpts(c.ctype) + '</select></label>';
+    h += '<label>需求部门<select name="dept">' + colorDeptOpts(c.dept) + '</select></label>';
+    h += '<label>状态<select name="status">' + colorStatusOpts(s) + '</select></label>';
+    h += '<label>期望交付<input type="date" name="due" value="' + esc(c.due || '') + '"></label>';
+    h += '<label>需求提交<input type="date" name="request" value="' + esc(c.request || '') + '"></label>';
+    h += '<label>试色方式<input name="trial" value="' + esc(c.trial || '') + '"></label>';
+    h += '<label>完成时间<input type="date" name="finish" value="' + esc(c.finish || '') + '"></label>';
+    h += '<label class="full">备注<input name="note" value="' + esc(c.note || '') + '"></label>';
+    h += '<div class="form-actions"><button type="button" class="btn" data-act="close-drawer">关闭</button><button type="submit" class="btn primary">保存需求信息</button></div>';
+    h += '</form>';
     openDrawer('COLOR REQUEST', h);
+    $('#colorDrawerForm').addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      var el = this.elements;
+      var spu = el['spu'].value.trim(), color = el['color'].value.trim();
+      if (!spu) { toast('请输入 SPU'); el['spu'].focus(); return; }
+      if (!color) { toast('请输入颜色名'); el['color'].focus(); return; }
+      var finishVal = el['finish'].value || null;
+      var patch = {
+        spu: spu, color: color, ref: el['ref'].value.trim(),
+        ctype: el['ctype'].value, dept: el['dept'].value,
+        status: el['status'].value, due: el['due'].value || null,
+        request: el['request'].value || null, trial: el['trial'].value.trim(),
+        finish: finishVal, done: finishVal ? '已完成' : (c.finish ? '未完成' : c.done),
+        note: el['note'].value.trim()
+      };
+      Object.assign(c, patch);
+      APP.colorPatches[id] = Object.assign({}, APP.colorPatches[id] || {}, patch);
+      appSave();
+      closeDrawer();
+      render();
+      openColor(id);
+      toast('需求信息已更新');
+    });
+  }
+
+  function colorChartSeries() {
+    var all = colorMonthStats();
+    var cur = currentMonthKey();
+    var curDate = parse(cur + '-01');
+    var nextKey = curDate ? iso(addMonthsDate(curDate, 1)).slice(0, 7) : cur;
+    var series = all.filter(function (d) {
+      if (!d.planned) return false;
+      return state.year ? true : d.key <= nextKey;
+    });
+    if (!series.length) series = all.filter(function (d) { return d.planned; });
+    return series;
+  }
+  function colorLineChartSvg(series) {
+    var W = 760, H = 300, L = 34, R = 16, T = 20, B = 34, cw = W - L - R, ch = H - T - B;
+    var maxC = Math.max(1, series.reduce(function (a, d) { return Math.max(a, d.planned, d.done, d.onTime); }, 0));
+    var step = cw / series.length;
+    var bars = '', pts = '', ptsOn = '', dots = '', odots = '';
+    for (var g = 0; g <= 2; g++) {
+      var gy = T + ch - ch * g / 2;
+      bars += '<line x1="' + L + '" y1="' + gy + '" x2="' + (W - R) + '" y2="' + gy + '" stroke="#EAE6DC"></line>';
+    }
+    series.forEach(function (d, i) {
+      var x = L + i * step, bw = Math.max(3, step * 0.21);
+      var px = x + step * 0.15;
+      var ph = d.planned / maxC * ch, ah = d.done / maxC * ch, oh = d.onTime / maxC * ch;
+      var pTip = d.label + ' 计划完成：' + d.planned + ' 项';
+      var aTip = d.label + ' 实际完成：' + d.done + ' 项';
+      var oTip = d.label + ' 按时完成：' + d.onTime + ' 项';
+      var rTip = d.label + ' 完成率：' + d.rate + '%（' + d.done + '/' + d.planned + '）';
+      var orTip = d.label + ' 按时完成率：' + d.onTimeRate + '%（' + d.onTime + '/' + d.planned + '）';
+      var overlap = d.rate === d.onTimeRate;
+      var cTip = d.label + ' 完成率：' + d.rate + '%（' + d.done + '/' + d.planned + '）\n按时完成率：' + d.onTimeRate + '%（' + d.onTime + '/' + d.planned + '）';
+      bars += '<rect data-ovm="' + esc(pTip) + '" x="' + px + '" y="' + (T + ch - ph) + '" width="' + bw + '" height="' + ph + '" fill="#8FA3B8"><title>' + esc(pTip) + '</title></rect>';
+      bars += '<rect data-ovm="' + esc(aTip) + '" x="' + (px + bw + 2) + '" y="' + (T + ch - ah) + '" width="' + bw + '" height="' + ah + '" fill="#107C10"><title>' + esc(aTip) + '</title></rect>';
+      bars += '<rect data-ovm="' + esc(oTip) + '" x="' + (px + 2 * (bw + 2)) + '" y="' + (T + ch - oh) + '" width="' + bw + '" height="' + oh + '" fill="#0078D4"><title>' + esc(oTip) + '</title></rect>';
+      var cx = x + step / 2;
+      var cy = T + ch - d.rate / 100 * ch;
+      var oy = T + ch - d.onTimeRate / 100 * ch;
+      pts += (i ? ' ' : '') + cx + ',' + cy;
+      ptsOn += (i ? ' ' : '') + cx + ',' + oy;
+      dots += '<circle data-ovm="' + esc(overlap ? cTip : rTip) + '" cx="' + cx + '" cy="' + cy + '" r="2.6" fill="#CA5010"><title>' + esc(overlap ? cTip : rTip) + '</title></circle>';
+      odots += '<circle data-ovm="' + esc(overlap ? cTip : orTip) + '" cx="' + cx + '" cy="' + oy + '" r="7" fill="transparent" pointer-events="all"><title>' + esc(overlap ? cTip : orTip) + '</title></circle>' +
+        '<circle cx="' + cx + '" cy="' + oy + '" r="2.4" fill="#F2C811" pointer-events="none"></circle>';
+      bars += '<text x="' + cx + '" y="' + (H - 8) + '" font-size="9.5" text-anchor="middle" fill="#4B4A47">' + esc(d.label.slice(2)) + '</text>';
+    });
+    return '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="配色月度完成情况">' + bars +
+      '<polyline points="' + ptsOn + '" fill="none" stroke="#F2C811" stroke-width="1.8" stroke-dasharray="5 4"></polyline>' +
+      '<polyline points="' + pts + '" fill="none" stroke="#CA5010" stroke-width="1.8"></polyline>' + dots + odots +
+      '<text x="' + (L - 4) + '" y="' + (T + 4) + '" font-size="9.5" text-anchor="end" fill="#4B4A47">' + maxC + '</text>' +
+      '<text x="' + (L - 4) + '" y="' + (T + ch) + '" font-size="9.5" text-anchor="end" fill="#4B4A47">0</text></svg>';
+  }
+  function bindChartTips() {
+    var chart = document.querySelector('#modalBody .ovm-chart');
+    var tip = chart && chart.querySelector('.ovm-tip');
+    if (!chart || !tip) return;
+    $$('[data-ovm]', chart).forEach(function (el) {
+      var show = function (ev) {
+        tip.textContent = el.getAttribute('data-ovm');
+        tip.hidden = false;
+        var r = chart.getBoundingClientRect();
+        var x = ev.clientX - r.left + 10, y = ev.clientY - r.top - 28;
+        if (x > r.width - 370) x = Math.max(0, r.width - 370);
+        if (y < 0) y = 0;
+        tip.style.left = x + 'px';
+        tip.style.top = y + 'px';
+      };
+      el.addEventListener('mouseenter', show);
+      el.addEventListener('mousemove', show);
+      el.addEventListener('mouseleave', function () { tip.hidden = true; });
+    });
+  }
+  function openColorOnTimeModal() {
+    var series = colorChartSeries();
+    var h = '<div class="legend" style="margin-bottom:6px"><span><i style="background:#8FA3B8"></i>计划完成</span><span><i style="background:#107C10"></i>实际完成</span><span><i style="background:#0078D4"></i>按时完成</span><span><i style="background:#CA5010"></i>完成率</span><span><i style="background:none;border-top:2px dashed #F2C811;height:0;border-radius:0"></i>按时完成率</span></div>';
+    h += '<div class="ovm-chart" style="position:relative">' + (series.length ? colorLineChartSvg(series) : '<div class="empty">暂无配色数据</div>') + '<div class="ovm-tip" hidden></div></div>';
+    openModal('配色月度完成情况', h);
+    var modal = document.querySelector('.modal'); if (modal) modal.style.width = 'min(900px,96vw)';
+    bindChartTips();
+  }
+  function openColorCycleTopModal() {
+    var items = D.colors.filter(function (c) { return c.done === '已完成' && c.request && c.finish; })
+      .map(function (c) { return { c: c, days: diffDays(c.request, c.finish) }; })
+      .filter(function (x) { return x.days != null && x.days >= 0; });
+    var long5 = items.slice().sort(function (a, b) { return b.days - a.days; }).slice(0, 5);
+    var short5 = items.slice().sort(function (a, b) { return a.days - b.days; }).slice(0, 5);
+    var row = function (x, i) {
+      var c = x.c;
+      return '<tr><td class="num">' + (i + 1) + '</td>' +
+        '<td class="name"><span class="swatch" style="' + colorStyle(c.color, c.ref) + '"></span> ' + esc(c.spu) + '</td>' +
+        '<td><b style="font-weight:600">' + esc(c.color) + '</b>' + (c.ref ? '<small style="display:block;color:var(--faint);font-size:9.5px">' + esc(c.ref) + '</small>' : '') + '</td>' +
+        '<td class="muted nowrap">' + esc(c.ctype) + '</td>' +
+        '<td class="nowrap">' + esc(c.dept) + '</td>' +
+        '<td class="num">' + fmt(c.due) + '</td>' +
+        '<td class="num">' + fmt(c.finish) + '</td>' +
+        '<td class="num"><b>' + x.days + ' 天</b></td></tr>';
+    };
+    var table = function (list) {
+      if (!list.length) return '<tr><td colspan="8"><div class="empty">暂无已完成的配色项目</div></td></tr>';
+      return list.map(row).join('');
+    };
+    var head = '<th>#</th><th>SPU</th><th>颜色</th><th>项目类型</th><th>需求部门</th><th>期望交付</th><th>完成时间</th><th>周期</th>';
+    var h = '<div class="drawer-section"><div class="ds-title">周期最长 TOP5</div><table class="tbl"><thead><tr>' + head + '</tr></thead><tbody>' + table(long5) + '</tbody></table></div>';
+    h += '<div class="drawer-section"><div class="ds-title">周期最短 TOP5</div><table class="tbl"><thead><tr>' + head + '</tr></thead><tbody>' + table(short5) + '</tbody></table></div>';
+    openModal('配色完成周期 TOP5', h);
+    var modal = document.querySelector('.modal'); if (modal) modal.style.width = 'min(1120px,97vw)';
   }
 
   /* ---------------- 搜索 ---------------- */
@@ -3525,7 +6168,71 @@ function outOrderedBalls(arr, prog) {
 
   /* ---------------- 事件绑定 ---------------- */
   function bindView(id) {
+    $$('[data-sortkey]').forEach(function (th) {
+      th.addEventListener('click', function () {
+        var scope = this.getAttribute('data-sortscope'), key = this.getAttribute('data-sortkey');
+        var st = state[scope];
+        if (!st) return;
+        if (st.col === key) st.dir = -(st.dir || 1);
+        else { st.col = key; st.dir = 1; }
+        if (scope === 'pool') st.sort = '';
+        var y = window.scrollY;
+        var sc = this.closest('.table-scroll');
+        var scrolls = $$('.table-scroll');
+        var scIndex = sc ? scrolls.indexOf(sc) : -1;
+        var scLeft = sc ? sc.scrollLeft : 0;
+        render();
+        if (scIndex >= 0) {
+          var sc2 = $$('.table-scroll')[scIndex];
+          if (sc2) sc2.scrollLeft = scLeft;
+        }
+        window.scrollTo(0, y);
+      });
+    });
     if (id === 'overview') {
+      $$('[data-caldate]').forEach(function (cell) {
+        cell.addEventListener('click', function () { openCalendarDayModal(this.getAttribute('data-caldate')); });
+      });
+      var ovTypeMonth = $('#ov-type-month');
+      if (ovTypeMonth) ovTypeMonth.addEventListener('change', function () {
+        var y = window.scrollY;
+        state.overview.typeMonth = this.value;
+        render();
+        window.scrollTo(0, y);
+      });
+      var ovTypeTip = $('#ovTypeTip');
+      $$('.ov-donut-seg').forEach(function (seg) {
+        seg.addEventListener('mouseenter', function () {
+          if (!ovTypeTip) return;
+          ovTypeTip.textContent = seg.getAttribute('data-type') + ' · ' + seg.getAttribute('data-count') + ' 项 · ' + seg.getAttribute('data-pct') + '%';
+          ovTypeTip.hidden = false;
+        });
+        seg.addEventListener('mouseleave', function () {
+          if (ovTypeTip) ovTypeTip.hidden = true;
+        });
+      });
+      var ovWbsMonth = $('#ov-wbs-month');
+      if (ovWbsMonth) ovWbsMonth.addEventListener('change', function () {
+        var y = window.scrollY;
+        state.overview.wbsMonth = this.value;
+        render();
+        window.scrollTo(0, y);
+      });
+      $$('[data-calnav]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          var act = this.getAttribute('data-calnav');
+          var mk = state.overview.calMonth || currentMonthKey();
+          if (act === 'today') state.overview.calMonth = currentMonthKey();
+          else {
+            var d = parse(mk + '-01');
+            d = new Date(d.getFullYear(), d.getMonth() + (act === 'next' ? 1 : -1), 1);
+            state.overview.calMonth = d.getFullYear() + '-' + pad(d.getMonth() + 1);
+          }
+          var y = window.scrollY;
+          render();
+          window.scrollTo(0, y);
+        });
+      });
       $$('.risk-tabs button').forEach(function (b) {
         b.addEventListener('click', function () {
           var dim = this.getAttribute('data-risk-dim');
@@ -3564,6 +6271,8 @@ function outOrderedBalls(arr, prog) {
       var md = $('#map-done'); if (md) md.addEventListener('change', function () { state.map.done = this.value; render(); });
       $$('.map-chip').forEach(function (chip) {
         chip.addEventListener('pointerdown', function (ev) {
+          if (chip.hasAttribute('data-delay-clone')) return;
+          if (ev.target.closest && ev.target.closest('.map-chip-del')) return;
           if (ev.button != null && ev.button !== 0) return;
           mapDrag = { id: chip.getAttribute('data-id'), type: chip.getAttribute('data-maptype'), x: ev.clientX, y: ev.clientY, moved: false, chip: chip };
           try { chip.setPointerCapture(ev.pointerId); } catch (e) {}
@@ -3579,7 +6288,7 @@ function outOrderedBalls(arr, prog) {
       var p = $('#pool-pri'); if (p) p.addEventListener('change', function () { state.pool.priority = this.value; render(); });
       var pk = $('#pool-key'); if (pk) pk.addEventListener('change', function () { state.pool.key = this.value; render(); });
       $$('[data-poolsort]').forEach(function (b) {
-        b.addEventListener('click', function () { state.pool.sort = this.getAttribute('data-poolsort'); render(); });
+        b.addEventListener('click', function () { state.pool.sort = this.getAttribute('data-poolsort'); state.pool.col = ''; render(); });
       });
     }
     if (id === 'key') {
@@ -3680,6 +6389,12 @@ function outOrderedBalls(arr, prog) {
       var cd = $('#color-dept'); if (cd) cd.addEventListener('change', function () { state.color.dept = this.value; render(); });
     }
     if (id === 'wbs') {
+      $$('[data-wbsedit]').forEach(function (b) {
+        b.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          openWbsEditorFromBoard(this.getAttribute('data-wbsedit'));
+        });
+      });
       $$('[data-wbsproj]').forEach(function (b) {
         b.addEventListener('click', function () {
           state.wbs.proj = this.getAttribute('data-wbsproj');
@@ -3734,6 +6449,7 @@ function outOrderedBalls(arr, prog) {
           var nowDone = this.classList.contains('on') ? '未完成' : '已完成';
           var patch = { done: nowDone, actual: nowDone === '已完成' ? TODAY : null };
           setOV('wbs', key, patch);
+          syncWbsCompletionForTask(key, true);
           toast(nowDone === '已完成' ? '已标记完成（本地）' : '已恢复为未完成（本地）');
           var y = window.scrollY; render(); window.scrollTo(0, y);
         });
@@ -3750,8 +6466,11 @@ function outOrderedBalls(arr, prog) {
               ph.tasks.forEach(function (x) { if (x.taskKey === key) cur = taskEff(x); });
             });
           });
-          if (cur && !!cur.notDo !== want) toggleNotDo(key);
-          else { var y = window.scrollY; render(); window.scrollTo(0, y); }
+          if (cur && !!cur.notDo !== want) {
+            toggleNotDo(key);
+            syncWbsCompletionForTask(key, true);
+            var y = window.scrollY; render(); window.scrollTo(0, y);
+          } else { var y = window.scrollY; render(); window.scrollTo(0, y); }
         });
       });
       $$('[data-wbsactual]').forEach(function (inp) {
@@ -3762,6 +6481,7 @@ function outOrderedBalls(arr, prog) {
           if (v && !/^\d{4}-\d{2}-\d{2}$/.test(v)) { toast('请输入 YYYY-MM-DD 格式的日期'); this.value = this.defaultValue; return; }
           setOV('wbs', key, { actual: v || null });
           if (v) setOV('wbs', key, { done: '已完成' });
+          syncWbsCompletionForTask(key, true);
           toast(v ? '实际完成日期已更新' : '已清除实际完成日期');
           var y2 = window.scrollY; render(); window.scrollTo(0, y2);
         });
@@ -3770,6 +6490,46 @@ function outOrderedBalls(arr, prog) {
   }
 
   function bindGlobal() {
+    var yearSel = $('#yearFilter');
+    if (yearSel) yearSel.addEventListener('change', function () {
+      state.year = this.value;
+      var y = window.scrollY;
+      render();
+      window.scrollTo(0, y);
+    });
+    var yearReset = $('#yearReset');
+    if (yearReset) yearReset.addEventListener('click', function () {
+      state.year = '';
+      var y = window.scrollY;
+      render();
+      window.scrollTo(0, y);
+    });
+    document.addEventListener('change', function (ev) {
+      var box = ev.target;
+      var det = box && box.closest ? box.closest('details[data-msid]') : null;
+      if (!det) return;
+      var fid = det.getAttribute('data-msid');
+      var target = MS_FILTERS[fid];
+      if (!target) return;
+      var store = state[target[0]];
+      if (!store) return;
+      var vals = [];
+      if (!box.hasAttribute('data-msall')) {
+        Array.prototype.forEach.call(det.querySelectorAll('input[data-msval]'), function (cb) {
+          if (cb.checked) vals.push(cb.getAttribute('data-msval'));
+        });
+      }
+      store[target[1]] = vals;
+      var y = window.scrollY;
+      render();
+      var next = document.querySelector('details[data-msid="' + fid + '"]');
+      if (next) next.open = true;
+      window.scrollTo(0, y);
+    });
+    document.addEventListener('click', function (ev) {
+      if (ev.target.closest && ev.target.closest('.msel')) return;
+      $$('details.msel-details[open]').forEach(function (d) { d.removeAttribute('open'); });
+    });
     $$('.nav-item').forEach(function (b) {
       b.addEventListener('click', function () {
         location.hash = '#/' + this.getAttribute('data-nav');
@@ -3813,11 +6573,25 @@ function outOrderedBalls(arr, prog) {
         else if (act === 'open-map') { openMap(t.getAttribute('data-type'), t.getAttribute('data-text')); }
         else if (act === 'open-out') { openOut(id); }
         else if (act === 'open-color') { openColor(id); }
+        else if (act === 'color-quick') { state.color.quick = t.getAttribute('data-keydone') || ''; render(); }
+        else if (act === 'color-ontime') { openColorOnTimeModal(); }
+        else if (act === 'color-cycle-top') { openColorCycleTopModal(); }
+        else if (act === 'open-product-cycle') { openProductCycleModal(); }
+        else if (act === 'open-cycle-dim') { openCycleDimensionModal(t.getAttribute('data-dim')); }
         else if (act === 'out-add') { openOutAdd(); }
         else if (act === 'out-edit') { closeDrawer(); openOutEdit(id); }
         else if (act === 'color-add') { openColorAdd(); }
         else if (act === 'color-edit') { closeDrawer(); openColorEdit(id); }
         else if (act === 'color-del') { deleteColor(id); }
+        else if (act === 'delay-clear') { clearDelayRecords(t.getAttribute('data-name')); }
+        else if (act === 'delay-clear') {
+          var dname = t.getAttribute('data-name');
+          if (!confirm('确定删除“' + dname + '”的全部延期记录？')) return;
+          delete APP.delayRecords[dname];
+          D.pool.forEach(function (p) { if (p.name === dname) p.delayRecords = []; });
+          D.keyProjects.forEach(function (k) { if (k.name === dname) k.delayRecords = []; });
+          appSave(); closeDrawer(); render(); toast('已删除延期记录');
+        }
         else if (act === 'goto-wbs') {
           state.wbs.proj = id; state.wbs.mode = 'list';
           closeDrawer();
@@ -3831,10 +6605,11 @@ function outOrderedBalls(arr, prog) {
         else if (act === 'goto-pool') { location.hash = '#/pool'; }
         else if (act === 'reset-filters') {
           var sc = t.getAttribute('data-scope');
-          if (sc === 'key') state.key = { q: '', type: '', pri: '', only: '', done: '', month: '', sort: 'risk' };
-          else if (sc === 'map') state.map = { type: '', q: '', status: '', pri: '', done: '' };
-          else if (sc === 'pool') state.pool = { q: '', type: '', status: '', priority: '', done: '', key: '', sort: 'risk' };
-          else if (sc === 'color') state.color = { q: '', spu: '', status: '', dept: '' };
+          if (sc === 'cycle') state.overview.cycleTypes = [];
+          else if (sc === 'key') state.key = { q: '', type: '', pri: '', only: '', done: '', month: '', sort: 'risk' };
+          else if (sc === 'map') state.map = { type: '', q: '', status: '', pri: '', done: '', month: '' };
+          else if (sc === 'pool') state.pool = { q: '', type: '', status: '', priority: '', done: '', key: '', sort: 'risk', col: '', dir: 1 };
+          else if (sc === 'color') state.color = { q: '', spu: '', status: '', dept: '', quick: '', col: 'due', dir: -1 };
           render();
         }
         else if (act === 'goto-key') {
@@ -3851,8 +6626,7 @@ function outOrderedBalls(arr, prog) {
         else if (act === 'open-recycle') { openRecycle(); }
         else if (act === 'edit-key') { openProjectForm('key-edit', id); }
         else if (act === 'del-key') { deleteKeyProject(id); }
-        
-
+        else if (act === 'save-now') { saveNow(); }
         else if (act === 'print') { window.print(); }
         $('#searchResults').hidden = true;
         ev.stopPropagation();
@@ -4066,6 +6840,7 @@ function outOrderedBalls(arr, prog) {
 
   
   function updateNav() {
+    refreshYearFilter();
     var c = counts();
     $('#navCountPool').textContent = D.pool.length;
     $('#navCountMap').textContent = D.keyProjects.length;
@@ -4097,8 +6872,12 @@ function outOrderedBalls(arr, prog) {
     } catch (e) {}
   });
   if (!location.hash) location.hash = '#/overview';
+  initHistoryUndo();
+  restoreHistoryEntry();
   window.addEventListener('hashchange', render);
   render();
+  showUndoToast();
+  setInterval(function () { if (refreshToday()) render(); }, 60000);
 })();
 
 
